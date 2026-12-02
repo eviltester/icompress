@@ -52,19 +52,23 @@ function combineIntoUrlPath(...pathParts) {
     return combinedPath;
 }
 
-async function createFolderStructureForImage(image, root) {
-    image.setState(ImageDetails.States.CREATING_FOLDERS);
-    image.setRootFolder(root);
-
+function imageFilePath(image, root) {
     const page = new Url(image.getFoundOnPage());
     const directory = page.pathname.split('/').filter(Boolean).join('_') || '_root';
     const source = new Url(image.getSrc());
     const filename = source.pathname.split('/').pop();
     if (!filename) throw new Error(`Image URL has no filename: ${source.href}`);
+    return combineIntoPath(root, directory, filename, filename);
+}
 
-    image.setOriginalFileName(filename);
-    const fileDirPath = combineIntoPath(root, directory, filename);
+async function createFolderStructureForImage(image, root, chooseFile = imageFilePath) {
+    image.setState(ImageDetails.States.CREATING_FOLDERS);
+    image.setRootFolder(root);
+
+    const file = chooseFile(image, root);
+    const fileDirPath = Path.dirname(file);
     await createDir(fileDirPath);
+    image.setOriginalFileName(Path.basename(file));
     image.setFileDirPath(fileDirPath);
     image.setState(ImageDetails.States.FILE_SYSTEM_IS_READY);
     return image;
@@ -89,6 +93,7 @@ function outputImageJsonFiles(imagesToOutput) {
 
 module.exports ={
     createDir,
+    imageFilePath,
     createFolderStructureForImage,
     outputImageJsonFile,
     outputImageJsonFiles,

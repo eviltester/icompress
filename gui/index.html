@@ -85,6 +85,7 @@
                         <button id="processitemap">Scan sitemap</button>
                     </div>
                 </form>
+                <button type="button" id="resume-saved-scan" class="resume-saved-scan">Resume saved scan…</button>
             </section>
 
             <section id="preview" class="card settings-card" hidden>
@@ -190,6 +191,7 @@
             <h2 id="comparison-title"></h2>
             <div class="comparison-actions">
                 <button id="save-compressed-image" type="button" class="primary" hidden>Save As…</button>
+                <button id="comparison-maximize" type="button">Maximize</button>
                 <form method="dialog"><button autofocus>Close</button></form>
             </div>
         </header>
@@ -199,17 +201,24 @@
             <dt>Source page</dt>
             <dd><a id="comparison-page-url" target="_blank" rel="noopener noreferrer"></a></dd>
         </dl>
+        <div class="comparison-toolbar" role="group" aria-label="Image zoom">
+            <button id="comparison-zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+            <output id="comparison-zoom-level" aria-label="Zoom level">Fit</output>
+            <button id="comparison-zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+            <button id="comparison-fit" type="button" title="Fit both images">Reset zoom</button>
+            <p>Scroll to zoom. Move over either image to pan both.</p>
+        </div>
         <div class="comparison-images">
             <figure>
                 <figcaption>Original <span id="comparison-original-size"></span></figcaption>
-                <div class="comparison-image">
-                    <img id="comparison-original" alt="Original image">
+                <div class="comparison-image" tabindex="0" role="group" aria-label="Original preview, arrow keys to pan when zoomed">
+                    <img id="comparison-original" alt="Original image" draggable="false">
                 </div>
             </figure>
             <figure>
                 <figcaption>Compressed <span id="comparison-output-size"></span></figcaption>
-                <div class="comparison-image">
-                    <img id="comparison-output" alt="Compressed image">
+                <div class="comparison-image" tabindex="0" role="group" aria-label="Compressed preview, arrow keys to pan when zoomed">
+                    <img id="comparison-output" alt="Compressed image" draggable="false">
                     <p id="comparison-unavailable" hidden></p>
                 </div>
             </figure>

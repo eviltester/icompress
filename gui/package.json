@@ -25,6 +25,11 @@
   "devDependencies": {
     "electron": "^15.0.0"
   },
+  "overrides": {
+    "extract-zip": {
+      "yauzl": "^3.3.1"
+    }
+  },
   "dependencies": {
     "ag-grid-community": "^26.1.0",
     "node-ipc": "^10.1.0",

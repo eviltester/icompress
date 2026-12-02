@@ -46,11 +46,22 @@ async function ffmpegCompress(image, inputFile, outputFile, forceCompress) {
     }
 }
 
-async function imageMagickCompress(image, inputFile, outputFile, forceCompress, onResult) {
+async function imageMagickCompress(image, inputFile, outputFile, forceCompress, onResult, cachedResults) {
     image.setState(ImageStates.COMPRESSING_VIA_IMAGEMAGICK);
     let succeeded = false;
     for (const command of ImageMagick.applicableCommands(inputFile)) {
         checkCancelled();
+        const cached = cachedResults?.get(command.name);
+        if (cached) {
+            image.addCommand(command.template, {
+                inputFileName: inputFile,
+                outputFileName: cached.outputFile,
+                outputFileSize: cached.outputSize,
+                status: cached.status,
+            });
+            succeeded = true;
+            continue;
+        }
         let details;
         try {
             const result = await ImageMagick.compressUsingCommand(command, inputFile, outputFile, forceCompress);
@@ -82,12 +93,12 @@ async function imageMagickCompress(image, inputFile, outputFile, forceCompress, 
     return image;
 }
 
-function compress(imageToCompress, forceCompressFfmpeg, forceCompressImageMagick, onResult){
-    return compressTo(imageToCompress, undefined, forceCompressFfmpeg, forceCompressImageMagick, onResult);
+function compress(imageToCompress, forceCompressFfmpeg, forceCompressImageMagick, onResult, cachedResults){
+    return compressTo(imageToCompress, undefined, forceCompressFfmpeg, forceCompressImageMagick, onResult, cachedResults);
 
 }
 
-async function compressTo(image, outputFolder, forceCompressFfmpeg, forceCompressImageMagick, onResult) {
+async function compressTo(image, outputFolder, forceCompressFfmpeg, forceCompressImageMagick, onResult, cachedResults) {
     checkCancelled();
     const inputFile = Path.resolve(image.getFullFilePath());
     const input = Path.parse(inputFile);
@@ -103,9 +114,9 @@ async function compressTo(image, outputFolder, forceCompressFfmpeg, forceCompres
     if (AnimatedGifDetector(data)) {
         const intermediate = gifIntermediatePath(inputFile, destination);
         await ffmpegCompress(image, inputFile, intermediate, forceCompressFfmpeg);
-        return imageMagickCompress(image, intermediate, outputFile, forceCompressImageMagick, onResult);
+        return imageMagickCompress(image, intermediate, outputFile, forceCompressImageMagick, onResult, cachedResults);
     }
-    return imageMagickCompress(image, inputFile, outputFile, forceCompressImageMagick, onResult);
+    return imageMagickCompress(image, inputFile, outputFile, forceCompressImageMagick, onResult, cachedResults);
 }
 
 module.exports={

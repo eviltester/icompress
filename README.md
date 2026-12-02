@@ -32,9 +32,33 @@ change. For later launches, run `npm --prefix gui start` from the project root.
 On macOS, you can also double-click `Start Image Squishy.command` in Finder
 after installing the dependencies.
 
-Windows currently requires the source launch steps above, which are untested
-on Windows. If the tools are outside your PATH, set the paths to `magick.exe`
-and `ffmpeg.exe` in Options.
+On Windows, use the source launch steps above. If Electron reports an incomplete
+install, run `npm --prefix gui ci` again before launching. If the compression
+tools are outside your PATH, set the paths to `magick.exe` and `ffmpeg.exe` in
+Options.
+
+## Restart or start a fresh scan
+
+When the selected output folder already contains files, **Restart session**
+reopens the latest matching page or sitemap scan and reuses saved images and
+variants where available. **Start from scratch** fetches and compresses again
+in a separate session in the same folder and preserves the earlier session.
+Use **Resume saved scan…** to open any `image-squishy-scan-*.jsonl` file.
+
+The scan file lists the page and image URLs, local originals, and compression
+results. Done marks are saved in the adjacent `.review.json` file. Keep those
+files and the image folders together if you move the scan. Restored results
+appear in the grid, and the app continues with unfinished pages and images.
+On older scans, Image Squishy can reuse results from matching per-image
+JSON files once it has rediscovered the images.
+
+## Compare images
+
+Open a result to compare the original and compressed image. Drag the corner
+of the popup to resize it or choose **Maximize**. Both images fit to their
+panes at up to their native size. Use the zoom buttons or scroll over an
+image to zoom, then move the pointer over either image to pan both. You can
+also use the arrow keys while an image pane has keyboard focus.
 
 ## Desktop settings
 

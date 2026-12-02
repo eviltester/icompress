@@ -4,10 +4,13 @@ const fs = require('fs').promises;
 const { randomUUID } = require('crypto');
 const { Worker } = require('worker_threads');
 const Events = require('../src/logging/events');
+const { saveDoneImage } = require('../src/persistence/scanSession');
 const { refreshTools } = require('./toolSettings');
 
 let win;
 let activeJob;
+let reviewSession;
+let quitWhenScanStops = false;
 
 function send(channel, payload) {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
@@ -48,12 +51,29 @@ app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
 });
 
-app.whenReady().then(() => {
-    createWindow();
-    app.on('activate', () => {
-        if (BrowserWindow.getAllWindows().length === 0) createWindow();
-    });
+app.on('before-quit', event => {
+    if (activeJob?.worker && activeJob.job.kind !== 'compress') {
+        event.preventDefault();
+        quitWhenScanStops = true;
+        interruptScan(activeJob, 'stopping');
+    }
 });
+
+if (app.requestSingleInstanceLock()) {
+    app.on('second-instance', () => {
+        if (win?.isMinimized()) win.restore();
+        if (win) win.focus();
+        else if (app.isReady()) createWindow();
+    });
+    app.whenReady().then(() => {
+        createWindow();
+        app.on('activate', () => {
+            if (BrowserWindow.getAllWindows().length === 0) createWindow();
+        });
+    });
+} else {
+    app.quit();
+}
 
 function generalProgress(message) {
     send('general-update', Events.newLogEvent(message));
@@ -74,6 +94,7 @@ function runWorker(filename, job) {
         finish('Another job is still running.');
         return;
     }
+    reviewSession = undefined;
     activeJob = { filename, job, window: win, attempt: 0 };
     launchWorker(activeJob);
 }
@@ -108,7 +129,11 @@ async function launchWorker(current) {
         if (message.done || message.error) result = message.done || message.error;
         if (activeJob !== current || win !== current.window) return;
         if (message.progress) generalProgress(message.progress);
-        if (message.sitemapVerified) send('main:sitemap-verified');
+        if (message.scanSession) {
+            current.job.manifest = message.scanSession.file;
+            reviewSession = message.scanSession.file;
+            send('main:scan-session', message.scanSession);
+        }
         if (message.scanProgress) send('main:scan-progress', message.scanProgress);
         if (message.compressionResult) send('main:compression-result', message.compressionResult);
     });
@@ -122,6 +147,7 @@ async function launchWorker(current) {
         } else {
             endJob(current, result || `Worker exited before reporting completion (code ${code}).`);
         }
+        if (quitWhenScanStops) app.quit();
     });
 }
 
@@ -205,6 +231,49 @@ ipcMain.handle('app:compress-choose-output-folder', async () => {
     if (!result.canceled) send('chosen-output-folder', result.filePaths[0]);
 });
 
+ipcMain.handle('app:choose-scan-mode', async (event, folder) => {
+    if (!win || event.sender !== win.webContents || activeJob || typeof folder !== 'string' ||
+        !path.isAbsolute(folder)) return;
+    const window = win;
+    const entries = await fs.readdir(folder).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+    });
+    if (win !== window || window.isDestroyed() || activeJob) return;
+    if (!entries.length) return 'restart';
+
+    const { response } = await dialog.showMessageBox(window, {
+        type: 'question',
+        title: 'Start website scan',
+        message: 'This output folder already contains files.',
+        detail: 'Restart session reuses saved work for this URL where available. Start from scratch creates a separate scan in this folder.',
+        buttons: ['Restart session', 'Start from scratch', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+    });
+    return ['restart', 'fresh'][response];
+});
+
+ipcMain.handle('app:choose-scan-session', async (event, folder) => {
+    if (!win || event.sender !== win.webContents || activeJob) return;
+    const result = await dialog.showOpenDialog(win, {
+        title: 'Open saved website scan',
+        defaultPath: folder || undefined,
+        properties: ['openFile'],
+        filters: [{ name: 'Image Squishy scan', extensions: ['jsonl'] }],
+    });
+    if (!result.canceled) return result.filePaths[0];
+});
+
+ipcMain.handle('app:mark-scan-image-done', (event, file, url, done) => {
+    if (!win || event.sender !== win.webContents || !reviewSession || file !== reviewSession ||
+        typeof url !== 'string' || typeof done !== 'boolean') {
+        throw new Error('The saved scan is no longer open.');
+    }
+    saveDoneImage(reviewSession, url, done);
+});
+
 function startCompression(inputFile, outputFolder) {
     if (typeof inputFile !== 'string' || !inputFile.trim()) {
         finish('Choose an input file to compress.');
@@ -222,13 +291,17 @@ ipcMain.on('app:compress-images-to', (event, inputFile, outputFolder) => {
     startCompression(inputFile, outputFolder);
 });
 
-function startScan(kind, input, outputFolder) {
+function startScan(kind, input, outputFolder, mode) {
     if (typeof outputFolder !== 'string' || !outputFolder.trim()) {
         finish('Choose an output folder.');
         return;
     }
-    runWorker('scan-worker.js', { kind, input, outputFolder });
+    runWorker('scan-worker.js', { kind, input, outputFolder, mode });
 }
 
-ipcMain.on('app:process-page-to', (event, url, outputFolder) => startScan('page', url, outputFolder));
-ipcMain.on('app:process-sitemap-to', (event, url, outputFolder) => startScan('sitemap', url, outputFolder));
+ipcMain.on('app:process-page-to', (event, url, outputFolder, mode) => startScan('page', url, outputFolder, mode));
+ipcMain.on('app:process-sitemap-to', (event, url, outputFolder, mode) => startScan('sitemap', url, outputFolder, mode));
+ipcMain.on('app:resume-saved-scan', (event, manifest) => {
+    if (!win || event.sender !== win.webContents || typeof manifest !== 'string' || !path.isAbsolute(manifest)) return;
+    runWorker('scan-worker.js', { kind: 'sitemap', outputFolder: path.dirname(manifest), manifest });
+});

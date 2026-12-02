@@ -31,7 +31,7 @@ async function downloadFile(url, file, forceDownload = false) {
         const info = await FS.promises.stat(file).catch(error => {
             if (error.code !== 'ENOENT') throw error;
         });
-        if (info && info.isFile()) return;
+        if (info?.isFile() && info.size > 0) return;
     }
 
     logger.logMessage(`Downloading ${url}`);

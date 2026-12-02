@@ -8,6 +8,7 @@ const { defaultMinimumImageBytes, minimumImageBytesKey } = require('../shell/too
 const { controller, signal } = require('../app/scanCancellation');
 const { QueueNames: Page } = require('../queues/pageQueues');
 const { QueueNames: Image } = require('../queues/imageQueues');
+const { ScanSession, sessionPath, readDoneImages } = require('../persistence/scanSession');
 
 let scanner;
 
@@ -40,8 +41,7 @@ function report(scanner, total) {
         + `Images: ${compressed} processed, ${downloading} downloading, ${compressing} compressing, ${pending} pending, ${skipped} skipped, ${failedImages} failed.`;
 }
 
-async function run() {
-    const { kind, input, outputFolder, toolConfig } = workerData;
+function scanUrl(input) {
     let url;
     try {
         url = new URL(input);
@@ -51,43 +51,83 @@ async function run() {
     if (!['http:', 'https:'].includes(url.protocol)) {
         throw new Error('Enter an HTTP or HTTPS URL.');
     }
+    return url.href;
+}
 
-    let urls = [url.href];
-    if (kind === 'sitemap') {
-        try {
-            await checkSitemapHeaders(url.href);
-        } catch (error) {
-            const detail = error.statusCode ? `HTTP ${error.statusCode} when fetching sitemap.`
-                : `Could not reach the sitemap (${error.message}).`;
-            throw new Error(detail + ' Check the URL.');
-        }
-        parentPort.postMessage({ sitemapVerified: true, scanProgress: 'Reading sitemap…' });
-        const sitemap = new Sitemapper({ timeout: 30000 });
-        const result = await sitemap.fetch(url.href);
-        urls = [...new Set(result.sites)];
-        if (urls.length === 0) throw new Error('The sitemap contained no page URLs.');
+async function sitemapPages(url) {
+    try {
+        await checkSitemapHeaders(url);
+    } catch (error) {
+        const detail = error.statusCode ? `HTTP ${error.statusCode} when fetching sitemap.`
+            : `Could not reach the sitemap (${error.message}).`;
+        throw new Error(detail + ' Check the URL.');
+    }
+    parentPort.postMessage({ scanProgress: 'Reading sitemap…' });
+    const sitemap = new Sitemapper({ timeout: 30000 });
+    const result = await sitemap.fetch(url);
+    const urls = [...new Set(result.sites)];
+    if (urls.length === 0) throw new Error('The sitemap contained no page URLs.');
+    return urls;
+}
+
+async function openSession(root, settings, { kind, input, manifest, mode }) {
+    if (manifest) {
+        const saved = ScanSession.open(manifest);
+        if (!saved) throw new Error('The saved scan could not be found.');
+        return saved;
     }
 
-    scanner = new Scanner(path.resolve(outputFolder), {
+    const url = scanUrl(input);
+    const fresh = mode === 'fresh';
+    const file = sessionPath(root, url, kind, fresh);
+    if (!fresh) {
+        const saved = ScanSession.open(file);
+        if (saved) {
+            if (saved.header.url !== url || saved.header.type !== kind) {
+                throw new Error('The saved scan has a different source.');
+            }
+            return saved;
+        }
+    }
+    const urls = kind === 'sitemap' ? await sitemapPages(url) : [url];
+    return ScanSession.create(file, url, urls, settings, kind, !fresh);
+}
+
+async function run() {
+    const { outputFolder, toolConfig } = workerData;
+    const root = path.resolve(outputFolder);
+    const settings = {
+        processImagesWhileScanning: toolConfig?.values?.['scan.processImagesWhileScanning'] !== 'false',
+        minimumImageBytes: Number(toolConfig?.values?.[minimumImageBytesKey] ?? defaultMinimumImageBytes),
+    };
+    const session = await openSession(root, settings, workerData);
+    const { urls, url, type } = session.header;
+    parentPort.postMessage({ scanSession: {
+        file: session.file, url, kind: type, doneImages: readDoneImages(session.file),
+    } });
+
+    scanner = new Scanner(root, {
         download: false,
         compressffmpeg: false,
         compressmagick: false,
     }, (compressionResult) => parentPort.postMessage({ compressionResult }),
-    (progress) => parentPort.postMessage({ progress }));
+    (progress) => parentPort.postMessage({ progress }), session);
 
-    for (const pageUrl of urls) scanner.addPageToScan(pageUrl);
+    for (const [index, pageUrl] of urls.entries()) {
+        if (index > 0 && index % 100 === 0) await delay(0);
+        if (signal.aborted) return;
+        scanner.addPageToScan(pageUrl);
+    }
     parentPort.postMessage({ scanProgress: report(scanner, urls.length) });
-    scanner.startQueueProcessing({
-        processImagesWhileScanning: toolConfig?.values?.['scan.processImagesWhileScanning'] !== 'false',
-        minimumImageBytes: Number(toolConfig?.values?.[minimumImageBytesKey] ?? defaultMinimumImageBytes),
-    });
+    scanner.startQueueProcessing(session.header.settings);
 
-    while (!signal.aborted && !scanner.queuesAreEmpty()) {
+    while (!signal.aborted && !session.error && !scanner.queuesAreEmpty()) {
         await delay(150, undefined, { signal }).catch(error => {
             if (error.name !== 'AbortError') throw error;
         });
         if (!signal.aborted) parentPort.postMessage({ scanProgress: report(scanner, urls.length) });
     }
+    if (session.error) throw session.error;
 
     if (signal.aborted) {
         while (scanner.hasActiveWork()) await delay(25);
@@ -103,7 +143,10 @@ async function run() {
     parentPort.postMessage({ done: `Scan finished. ${report(scanner, urls.length)}` });
 }
 
-run().catch((error) => {
+run().catch(async (error) => {
+    controller.abort();
+    scanner?.stopQueueProcessing();
+    while (scanner?.hasActiveWork()) await delay(25);
     parentPort.postMessage({ error: `Scan failed: ${error.message}` });
 }).finally(() => {
     scanner?.stopQueueProcessing();

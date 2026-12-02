@@ -1,7 +1,8 @@
 const agGrid = require('ag-grid-community');
 const { ipcRenderer, shell } = require('electron');
-const { basename } = require('path');
+const { basename, dirname } = require('path');
 const { pathToFileURL } = require('url');
+const { setupComparisonViewport } = require('./comparisonViewport');
 const { applicableImageMagickRecipes, animatedGifRecipe, imageMagickOutputPath, gifIntermediatePath } =
     require('../src/compression/recipes');
 
@@ -11,7 +12,7 @@ const scanSummary = byId('scan-summary');
 const scanTitle = byId('scan-title');
 const stopButton = byId('stop-scan');
 const pauseButton = byId('pause-scan');
-const operationButtons = ['compresssinglefile', 'compresssinglefileTo', 'processitemap', 'processpageurl']
+const operationButtons = ['compresssinglefile', 'compresssinglefileTo', 'processitemap', 'processpageurl', 'resume-saved-scan']
     .map(byId);
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const clock = new Intl.DateTimeFormat(undefined, {
@@ -20,6 +21,7 @@ const clock = new Intl.DateTimeFormat(undefined, {
 
 let busy = false;
 let checkingTools = false;
+let choosingScanMode = false;
 const resultRows = new Map();
 const pendingResultIds = new Set();
 const doneImages = new Set();
@@ -28,6 +30,7 @@ let logSequence = 0;
 let logRows = [];
 let lastScanProgress;
 let currentScan;
+let reviewSession;
 let previewOutput;
 let deferredPreview;
 
@@ -60,6 +63,7 @@ byId('reveal-output').onclick = () => {
 };
 
 const comparisonDialog = byId('comparison-dialog');
+const resetComparisonViewport = setupComparisonViewport(comparisonDialog);
 const originalImage = byId('comparison-original');
 const compressedImage = byId('comparison-output');
 const comparisonUnavailable = byId('comparison-unavailable');
@@ -146,6 +150,7 @@ function compareResult(result) {
             ? 'This variant saved no space.' : 'Compression failed.';
     }
     comparisonDialog.showModal();
+    resetComparisonViewport();
 }
 
 comparisonDialog.addEventListener('close', () => {
@@ -237,9 +242,21 @@ function renderDoneCell({ data }) {
     checkbox.checked = data.done;
     checkbox.title = data.done ? 'Clear done for all variants' : 'Mark as done for all variants';
     checkbox.setAttribute('aria-label', checkbox.title + ' of ' + data.image);
-    checkbox.onclick = event => {
+    checkbox.onclick = async event => {
         event.stopPropagation();
-        setImageDone(data.imageKey, checkbox.checked);
+        const done = checkbox.checked;
+        const session = reviewSession;
+        setImageDone(data.imageKey, done);
+        if (!session) return;
+        try {
+            await ipcRenderer.invoke('app:mark-scan-image-done', session, data.imageKey, done);
+        } catch (error) {
+            if (session !== reviewSession || doneImages.has(data.imageKey) !== done) return;
+            setImageDone(data.imageKey, !done);
+            const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+            operationStatus.textContent = 'Could not save review progress. ' + message;
+            log(operationStatus.textContent);
+        }
     };
     return checkbox;
 }
@@ -402,10 +419,10 @@ function setBusy(value) {
 }
 
 function updateOperationButtons() {
-    operationButtons.forEach(button => { button.disabled = busy || checkingTools; });
+    operationButtons.forEach(button => { button.disabled = busy || checkingTools || choosingScanMode; });
 }
 
-function startJob(channel, args, source, scanKind) {
+function startJob(channel, args, source, scanKind, restoring = false) {
     if (busy || checkingTools) return;
     flushResults();
     activity.api.flushAsyncTransactions();
@@ -414,14 +431,17 @@ function startJob(channel, args, source, scanKind) {
     logRows = [];
     resultRows.clear();
     doneImages.clear();
+    reviewSession = undefined;
     deferredPreview = undefined;
     lastScanProgress = undefined;
     byId('result-count').textContent = '0 variants';
     updatePreview(source);
     const checkingSitemap = scanKind === 'sitemap';
-    operationStatus.textContent = checkingSitemap ? 'Checking sitemap…' : 'Starting…';
+    operationStatus.textContent = restoring ? 'Opening saved scan…'
+        : checkingSitemap ? 'Checking sitemap…' : 'Starting…';
     setBusy(true);
-    log(checkingSitemap ? 'Checking sitemap…' : source ? 'Compressing ' + basename(source) : 'Starting website scan');
+    log(restoring || checkingSitemap ? operationStatus.textContent
+        : source ? 'Compressing ' + basename(source) : 'Starting website scan');
     ipcRenderer.send(channel, ...args);
 }
 
@@ -466,7 +486,8 @@ function setScanView(scan) {
 
 function showRunningScan() {
     currentScan.phase = 'running';
-    scanTitle.textContent = currentScan.kind === 'sitemap' ? 'Checking sitemap' : 'Scanning page';
+    scanTitle.textContent = currentScan.restoring ? 'Opening saved scan'
+        : currentScan.kind === 'sitemap' ? 'Checking sitemap' : 'Scanning page';
     pauseButton.disabled = false;
     pauseButton.textContent = 'Pause';
     stopButton.disabled = false;
@@ -477,9 +498,9 @@ pauseButton.onclick = () => {
     if (currentScan?.phase === 'paused') {
         showRunningScan();
         byId('spinner').hidden = false;
-        operationStatus.textContent = 'Restarting scan…';
+        operationStatus.textContent = 'Resuming scan…';
         lastScanProgress = undefined;
-        log('Restarting scan with the same settings.');
+        log('Resuming scan with the same settings.');
         ipcRenderer.send('app:restart-scan');
     } else if (currentScan?.phase === 'running') {
         currentScan.phase = 'pausing';
@@ -500,8 +521,19 @@ stopButton.onclick = () => {
     ipcRenderer.send('app:stop-scan');
 };
 
-ipcRenderer.on('main:sitemap-verified', () => {
-    if (currentScan?.phase === 'running') scanTitle.textContent = 'Scanning sitemap';
+ipcRenderer.on('main:scan-session', (_event, session) => {
+    if (reviewSession !== session.file) {
+        reviewSession = session.file;
+        for (const url of session.doneImages) doneImages.add(url);
+    }
+    if (currentScan) {
+        currentScan.kind = session.kind;
+        currentScan.url = session.url;
+        currentScan.restoring = false;
+        setPath('scan-source', session.url);
+        byId(session.kind === 'page' ? 'pageurl' : 'sitemapurl').value = session.url;
+        if (currentScan.phase === 'running') scanTitle.textContent = 'Scanning ' + session.kind;
+    }
 });
 
 ipcRenderer.on('main:scan-paused', () => {
@@ -509,19 +541,19 @@ ipcRenderer.on('main:scan-paused', () => {
     currentScan.phase = 'paused';
     byId('spinner').hidden = true;
     const message = 'Scan paused.';
-    scanTitle.textContent = 'Paused ' + currentScan.kind + ' scan';
+    scanTitle.textContent = currentScan.kind ? 'Paused ' + currentScan.kind + ' scan' : 'Paused scan';
     operationStatus.textContent = message;
     log(message);
     flushResults();
     activity.api.flushAsyncTransactions();
-    pauseButton.textContent = 'Restart scan';
+    pauseButton.textContent = 'Resume scan';
     pauseButton.disabled = false;
     if (document.activeElement === document.body) pauseButton.focus({ preventScroll: true });
 });
 
-function scan(event, kind, inputId) {
+async function scan(event, kind, inputId) {
     event.preventDefault();
-    if (busy || checkingTools) return;
+    if (busy || checkingTools || choosingScanMode) return;
     const output = selectedPath('outputfolder');
     if (!output) {
         operationStatus.textContent = 'Choose an output folder for the scan.';
@@ -529,8 +561,21 @@ function scan(event, kind, inputId) {
         return;
     }
     const url = byId(inputId).value.trim();
-    startJob('app:process-' + kind + '-to', [url, output], undefined, kind);
-    setScanView({ kind, url, output, button: event.submitter });
+    const button = event.submitter;
+    let mode;
+    choosingScanMode = true;
+    updateOperationButtons();
+    try {
+        mode = await ipcRenderer.invoke('app:choose-scan-mode', output);
+    } catch (error) {
+        operationStatus.textContent = 'Could not check the output folder. ' + error.message;
+    } finally {
+        choosingScanMode = false;
+        updateOperationButtons();
+    }
+    if (!mode || busy || checkingTools) return;
+    startJob('app:process-' + kind + '-to', [url, output, mode], undefined, kind);
+    setScanView({ kind, url, output, button });
 }
 
 byId('chooseFileToCompress').onclick = () => ipcRenderer.invoke('app:compress-choose-input-file');
@@ -539,6 +584,19 @@ byId('compresssinglefileTo').onclick = () => startCompression(true);
 byId('compresssinglefile').onclick = () => startCompression(false);
 byId('page-form').onsubmit = event => scan(event, 'page', 'pageurl');
 byId('sitemap-form').onsubmit = event => scan(event, 'sitemap', 'sitemapurl');
+byId('resume-saved-scan').onclick = async () => {
+    if (busy || checkingTools || choosingScanMode) return;
+    try {
+        const manifest = await ipcRenderer.invoke('app:choose-scan-session', selectedPath('outputfolder'));
+        if (!manifest || busy || checkingTools) return;
+        const output = dirname(manifest);
+        setPath('outputfolder', output);
+        startJob('app:resume-saved-scan', [manifest], undefined, undefined, true);
+        setScanView({ url: '', output, button: byId('resume-saved-scan'), restoring: true });
+    } catch (error) {
+        operationStatus.textContent = 'Could not open the saved scan. ' + error.message;
+    }
+};
 
 function setPath(id, value) {
     const element = byId(id);

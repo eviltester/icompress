@@ -10,6 +10,8 @@ const ImageStates = ImageDetails.States;
 const CompressImage = require("../compression/imageCompression");
 const Persist = require("../persistence/imagePersistence");
 const { signal } = require('../app/scanCancellation');
+const path = require('path');
+const { applicableImageMagickRecipes } = require('../compression/recipes');
 
 function ImageQueueNamesEnum(){
     this.IMAGES_TO_SCAN = "IMAGES_TO_SCAN";
@@ -28,12 +30,14 @@ const QueueNames = new ImageQueueNamesEnum();
 
 class ImageQueueManager{
 
-    constructor(forceActionsSettings, onResult, onFailure){
+    constructor(forceActionsSettings, onResult, onFailure, session){
         const ImageQNames = Object.getOwnPropertyNames(QueueNames);
         this.imageQueues = new Queues.QManager(ImageQNames);
         this.forceactions = forceActionsSettings;
         this.onResult = onResult;
         this.onFailure = onFailure;
+        this.session = session;
+        this.cachedResults = new WeakMap();
     }
 
     queues(){
@@ -60,7 +64,27 @@ class ImageQueueManager{
         const image = new ImageDetails.Image();
         image.setSrc(url);
         image.setFoundOnPageUrl(pageUrl);
-        this.imageQueues.addToQueue(image, QueueNames.IMAGES_TO_SCAN);
+        const saved = this.session?.restoreImage(image);
+        if (saved?.skipped) {
+            image.setState(ImageStates.IGNORED);
+            this.imageQueues.addToQueue(image, QueueNames.IMAGES_TO_IGNORE);
+        } else if (saved?.source) {
+            image.setOriginalFileName(path.basename(saved.source));
+            image.setFullFilePath(saved.source);
+            image.setRootFolder(this.session.folder);
+            image.setFileDirPath(path.dirname(saved.source));
+            for (const result of saved.variants.values()) this.onResult?.(result);
+            if (applicableImageMagickRecipes(saved.source).every(recipe => saved.variants.has(recipe.name))) {
+                image.setState(ImageStates.COMPRESSED_VIA_IMAGEMAGICK);
+                this.imageQueues.addToQueue(image, QueueNames.COMPRESSED_IMAGES);
+            } else {
+                image.setState(ImageStates.READY_TO_COMPRESS);
+                this.cachedResults.set(image, saved.variants);
+                this.imageQueues.addToQueue(image, QueueNames.IMAGES_TO_COMPRESS);
+            }
+        } else {
+            this.imageQueues.addToQueue(image, QueueNames.IMAGES_TO_SCAN);
+        }
     }
 
     async fetchImageHeaders(image) {
@@ -118,6 +142,7 @@ class ImageQueueManager{
             image.setState(ImageStates.WILL_DOWNLOAD);
             this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_PROCESS, QueueNames.IMAGES_TO_DOWNLOAD);
         }else{
+            this.session?.recordSkipped(image);
             image.setState(ImageStates.IGNORED);
             this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_PROCESS, QueueNames.IMAGES_TO_IGNORE);
         }
@@ -131,7 +156,11 @@ class ImageQueueManager{
         image.setState(ImageStates.ABOUT_TO_COMPRESS);
         this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_COMPRESS, QueueNames.COMPRESSING_IMAGES);
         try {
-            await CompressImage.compress(image, forceCompressFFmpeg, forceCompressMagick, this.onResult);
+            await CompressImage.compress(image, forceCompressFFmpeg, forceCompressMagick || Boolean(this.session),
+                result => {
+                    this.session?.recordVariant(result);
+                    this.onResult?.(result);
+                }, this.cachedResults.get(image));
             Persist.outputImageJsonFile(image);
             this.imageQueues.moveFromQToQ(image, QueueNames.COMPRESSING_IMAGES, QueueNames.COMPRESSED_IMAGES);
         } catch (error) {
@@ -163,7 +192,8 @@ class ImageQueueManager{
         if (!image) return;
 
         try {
-            await Persist.createFolderStructureForImage(image, rootFolder);
+            const chooseFile = this.session && (item => this.session.planOriginal(item));
+            await Persist.createFolderStructureForImage(image, rootFolder, chooseFile);
             image.setState(ImageStates.AWAITING_DOWNLOAD);
         } catch (error) {
             this.recordFailure(image, QueueNames.IMAGES_TO_DOWNLOAD, ImageStates.ERROR_CREATING_FOLDERS, 'Output folder', error);

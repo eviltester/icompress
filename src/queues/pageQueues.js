@@ -20,11 +20,13 @@ class PageQueueManager{
         this.pageQueues = new Queues.QManager(PageQNames);
     }
 
-    queueUpThePageURL(url) {
-        this.pageQueues.addToQueue(new Page.Page(url), QueueNames.READY_TO_SCAN);
+    queueUpThePageURL(url, scanned = false) {
+        const page = new Page.Page(url);
+        if (scanned) page.setState(Page.States.SCANNED);
+        this.pageQueues.addToQueue(page, scanned ? QueueNames.SCANNED : QueueNames.READY_TO_SCAN);
     }
 
-    async processPageQueueToScan(processImage) {
+    async processPageQueueToScan(processImages) {
         if (this.pageQueues.count(QueueNames.SCANNING) > 0) return;
         const page = this.pageQueues.findFirstInQWhere(QueueNames.READY_TO_SCAN, () => true);
         if (!page) return;
@@ -35,7 +37,7 @@ class PageQueueManager{
             page.setState(Page.States.SCANNING);
             const urls = page.getAllImageUrlsFromDom();
             checkCancelled();
-            for (const url of urls) processImage(url, page.getUrl());
+            processImages(page.getUrl(), urls);
             page.setState(Page.States.SCANNED);
             this.pageQueues.moveFromQToQ(page, QueueNames.SCANNING, QueueNames.SCANNED);
         } catch (error) {

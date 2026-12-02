@@ -4,15 +4,18 @@ const { defaultMinimumImageBytes } = require('../shell/toolConfig');
 
 class Scanner{
 
-    constructor(rootFolder, forceActions, onResult, onFailure) {
+    constructor(rootFolder, forceActions, onResult, onFailure, session) {
         this.forceActions = forceActions;
         this.rootFolder=rootFolder;
         this.pageQManager = new PageQueues.PageQueueManager();
-        this.imageQManager = new ImageQueues.ImageQueueManager(forceActions, onResult, onFailure);
+        this.imageQManager = new ImageQueues.ImageQueueManager(forceActions, onResult, onFailure, session);
+        this.session = session;
     }
 
     addPageToScan(aUrl){
-        this.pageQManager.queueUpThePageURL(aUrl);
+        const images = this.session?.pages.get(aUrl);
+        this.pageQManager.queueUpThePageURL(aUrl, Boolean(images));
+        for (const image of images || []) this.imageQManager.queueImage(image, aUrl);
     }
 
 
@@ -31,8 +34,9 @@ class Scanner{
     }
 
     startQueueProcessing({ processImagesWhileScanning = true, minimumImageBytes = defaultMinimumImageBytes } = {}) {
-        this.pageQManager.startPageProcessingQueue((imageUrl, pageUrl) => {
-            this.imageQManager.queueImage(imageUrl, pageUrl);
+        this.pageQManager.startPageProcessingQueue((pageUrl, images) => {
+            this.session?.recordPage(pageUrl, images);
+            for (const image of images) this.imageQManager.queueImage(image, pageUrl);
         }, 100);
 
         const imageQueueInterval = 25;
