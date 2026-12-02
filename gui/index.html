@@ -1,431 +1,220 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="UTF-8">
-    <!-- https://developer.mozilla.org/en-US/docs/Web/HTTP/CSP -->
-    <!--
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">
-    -->
-    <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'unsafe-inline';" />
-
-    <meta http-equiv="X-Content-Security-Policy" content="default-src 'self'; script-src 'self'">
-    <title>Web Image Utils</title>
-
-    <link rel="stylesheet" href="https://unpkg.com/ag-grid-community/dist/styles/ag-grid.css">
-    <link rel="stylesheet" href="https://unpkg.com/ag-grid-community/dist/styles/ag-theme-alpine.css">
-
-    <!-- https://stackoverflow.com/questions/52265415/electron-jquery-adding-a-loading-animated-gif-to-a-new-opening-window-animati -->
-
-    <style>
-        @keyframes spin {
-            0% {
-                transform: rotate(0deg);
-            }
-            100% {
-                transform: rotate(360deg);
-            }
-        }
-
-        .loading {
-            animation: spin 1s linear infinite;
-            width:1rem;
-            height:1rem;
-            display:block;
-
-            border: 4px solid red;
-            border-top-color: transparent;
-            border-radius: 50%;
-        }
-        .compressionImagesContainer{
-            display: flex;
-            flex-direction: row;
-        }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self';">
+    <title>Image Squishy</title>
+    <link rel="stylesheet" href="./node_modules/ag-grid-community/dist/styles/ag-grid.css">
+    <link rel="stylesheet" href="./node_modules/ag-grid-community/dist/styles/ag-theme-alpine.css">
+    <link rel="stylesheet" href="./styles.css">
+    <script src="./renderer.js" defer></script>
 </head>
 <body>
-<h1>Image Compression</h1>
-<div>
-    <!-- TODO: (Compress image to folder) button, choose input file and output folder, then have an 'replace original' button next to output files to copy compressed files-->
-    <div class="output-config">
-        <h2>Output Destination</h2>
-        <p><button id="chooseOutputFolder">Choose</button><label for="outputfolder">Output Folder:</label><span id='outputfolder' ></span></p>
-    </div>
-    <div class="compressionImagesContainer">
-        <div id="compressionConfig">
-            <div>
-                <h2>Compression Configuration <span class="loading" style="display:none"></span></h2>
-                <p><button id="chooseFileToCompress">Choose</button><label for="inputfile">File To compress:</label></p>
-                <p id='inputfile'
-                   style="word-break: break-all";
-                ></p>
-                <p><a id="inputFileLink" target="_blank"></a></p>
-                <img id="fileToCompress" style="float:left" width="200px" height="auto" style="display:none" />
+    <header class="app-header">
+        <div>
+            <h1>Image Squishy</h1>
+            <p>Optimise an image or scan a website.</p>
+        </div>
+        <div class="job-status">
+            <span id="spinner" class="spinner" aria-hidden="true" hidden></span>
+            <span id="operation-status" role="status">Ready</span>
+        </div>
+    </header>
+    <nav class="tabs" role="tablist" aria-label="Image Squishy views">
+        <button type="button" id="compression-tab" role="tab" aria-selected="true" aria-controls="compression-panel">Compression</button>
+        <button type="button" id="options-tab" role="tab" aria-selected="false" aria-controls="options-panel" tabindex="-1">Options</button>
+        <button type="button" id="help-tab" role="tab" aria-selected="false" aria-controls="help-panel" tabindex="-1">Help</button>
+    </nav>
 
+    <main id="compression-panel" class="compression-panel" role="tabpanel" aria-labelledby="compression-tab">
+        <section class="tool-checks" aria-label="Tool checks" aria-live="polite">
+            <div class="tool-check-list">
+                <p id="config-error" class="config-error" hidden></p>
+                <p id="magick-check" class="tool-check">ImageMagick · Checking…</p>
+                <p id="ffmpeg-check" class="tool-check">FFmpeg · Checking…</p>
             </div>
+            <button type="button" id="verify-tools">Check tools</button>
+        </section>
+        <section id="scan-summary" class="card scan-summary" aria-labelledby="scan-title" hidden>
+            <div>
+                <h2 id="scan-title"></h2>
+                <p id="scan-source"></p>
+                <p>Output folder <span id="scan-output"></span></p>
+            </div>
+            <div class="scan-actions">
+                <button type="button" id="pause-scan">Pause</button>
+                <button type="button" id="stop-scan">Stop scanning</button>
+            </div>
+        </section>
+        <div class="workspace">
+        <aside class="settings" aria-label="Compression settings">
+            <section class="card settings-card">
+                <h2>Output folder</h2>
+                <div class="picker">
+                    <div id="outputfolder" class="path-label" data-empty="No folder selected"></div>
+                    <button id="chooseOutputFolder">Choose…</button>
+                </div>
+            </section>
+
+            <section class="card settings-card">
+                <h2>Local image</h2>
+                <div class="picker">
+                    <div id="inputfile" class="path-label" data-empty="No image selected"></div>
+                    <button id="chooseFileToCompress">Choose…</button>
+                </div>
+                <div class="local-actions">
+                    <button id="compresssinglefileTo" class="primary">Compress to folder</button>
+                    <button id="compresssinglefile">Save beside original</button>
+                </div>
+            </section>
+
+            <section class="card settings-card">
+                <h2>Website scan</h2>
+                <form id="page-form" class="url-form">
+                    <label for="pageurl">Page URL</label>
+                    <div class="url-controls">
+                        <input type="url" id="pageurl" placeholder="https://example.com/page" required>
+                        <button id="processpageurl" class="primary">Scan page</button>
+                    </div>
+                </form>
+                <form id="sitemap-form" class="url-form">
+                    <label for="sitemapurl">Sitemap URL</label>
+                    <div class="url-controls">
+                        <input type="url" id="sitemapurl" placeholder="https://example.com/sitemap.xml" required>
+                        <button id="processitemap">Scan sitemap</button>
+                    </div>
+                </form>
+            </section>
+
+            <section id="preview" class="card settings-card" hidden>
+                <div class="section-heading">
+                    <h2>Preview</h2>
+                    <button id="reveal-output" hidden>Show in Finder</button>
+                </div>
+                <div class="previews">
+                    <figure id="original-preview" hidden>
+                        <img id="fileToCompress" alt="Original image">
+                        <figcaption>Original</figcaption>
+                    </figure>
+                    <figure id="compressed-preview" hidden>
+                        <img id="compressedFile" alt="Compressed image">
+                        <figcaption id="preview-caption">Compressed</figcaption>
+                    </figure>
+                </div>
+            </section>
+        </aside>
+
+        <div class="monitor">
+            <section class="card grid-panel results">
+                <header class="section-heading">
+                    <h2>Compression results</h2>
+                    <p id="result-count">0 variants</p>
+                </header>
+                <div id="imageGrid" class="ag-theme-alpine" aria-label="Compression results"></div>
+            </section>
+            <div id="grid-divider" class="grid-divider" role="separator" aria-orientation="horizontal"
+                 aria-label="Resize compression results and activity" aria-controls="imageGrid logGrid"
+                 aria-valuemin="0" aria-valuemax="100" aria-valuenow="70" tabindex="0"></div>
+            <section class="card grid-panel activity">
+                <header class="section-heading"><h2>Activity</h2></header>
+                <div id="logGrid" class="ag-theme-alpine" aria-label="Compression activity"></div>
+            </section>
         </div>
-        <div id="compressedImageDetails" style="display:none">
-            <h2>Compressed Image</h2>
-            <a id="compressedFileAtLink" target="_blank">
-                <img id="compressedFile"  width="200px" height="auto"/>
-            </a>
-            <p><a id="compressedFileNameLink" target="_blank"></a></p>
-            <p>Compressed File Size: <span id="compressedFileSize"></span></p>
-            <p>Compression %: <span id="compressedFilePercentage"></span></p>
-            <button onClick="openFolder(document.getElementById('compressedFile').src)">Open At</button>
         </div>
-    </div>
-    <button id="compresssinglefile">Compress Image In Current Folder</button>
-    <span class="loading" style="display:none"></span>
-    <button id="compresssinglefileTo">Compress Image To Output Folder</button>
-
-    <div>
-        <h2>Site Map Config</h2>
-        <label for="sitemapurl">Sitemap.xml Url</label>
-        <input type="url" id="sitemapurl"/>
-        <button id="processitemap">Process Sitemap</button>
-    </div>
-    <div>
-        <h2>Page URL Config</h2>
-        <label for="pageurl">Page Url</label>
-        <input type="url" id="pageurl"/>
-        <button id="processpageurl">Process Page Url</button>
-    </div>
-
-
-
-</div>
-<div>
-    <div id="errorMessage"></div>
-    <div id="imagedetails"></div>
-    <pre id="imageresponse"></pre>
-    <p id="messageresponse"></p>
-    <div id="imageGrid" class="ag-theme-alpine" style="height: 300px; width:100%;"></div>
-    <div id="logGrid" class="ag-theme-alpine" style="height: 300px; width:100%;"></div>
-
-</div>
-
-
-<script>
-
-        const agGrid = require( 'ag-grid-community');
-
-        // specify the columns for the log
-        const logColumnDefs = [
-        { field: "timestamp", suppressSizeToFit: true, cellStyle: {'line-height': '1.5em'}},
-        {   field: "message",
-            wrapText:true,
-            autoHeight: true,
-            cellStyle: {'line-height': '1.5em', 'word-break': 'normal', 'overflow-wrap': 'break-word'},
-        }
-        ];
-
-        // let the grid know which columns and what data to use
-        const logGridOptions = {
-            getRowNodeId: (data) => data.timestamp,
-            columnDefs: logColumnDefs,
-            defaultColDef: {resizable: true, sortable:true, filter:"agTextColumnFilter"},
-            rowData: [],
-
-            onGridReady: event => {event.api.sizeColumnsToFit()}
-        };
-
-        // lookup the container we want the Grid to use
-        const eGridDiv = document.querySelector('#logGrid');
-
-        // create the grid passing in the div to use together with the columns & data we want to use
-        new agGrid.Grid(eGridDiv, logGridOptions);
-
-        const showCompressedImageDetails = (compressedImagePath, compressedImageSize,
-                                            compressedFilePercentage, fileName
-            ) =>{
-            const compressedImageContainer = document.getElementById("compressedImageDetails");
-            compressedImageContainer.style.display="block";
-            const compressedImageView = document.getElementById("compressedFile");
-            compressedImageView.src = compressedImagePath;
-            const compressedFileAtLink = document.getElementById("compressedFileAtLink");
-            compressedFileAtLink.href = compressedImagePath;
-
-
-            fileSize = document.getElementById("compressedFileSize")
-            fileSize.innerText = compressedImageSize;
-
-            percentage = document.getElementById("compressedFilePercentage")
-            percentage.innerText = compressedFilePercentage;
-
-            fileNameA = document.getElementById("compressedFileNameLink")
-            fileNameA.href= compressedImagePath;
-            fileNameA.innerText = fileName;
-
-        }
-
-        const imageColumnDefs = [
-            { field: "fileName"},
-            { field: "status"},
-            { field: "outputSize", headerName: "bytes",
-                comparator: (valueA, valueB, nodeA, nodeB, isInverted) => valueA - valueB
-            },
-            { field: "compression",  headerName: "% of",
-                comparator: (valueA, valueB, nodeA, nodeB, isInverted) => valueA - valueB
-            },
-            { field: "outputFile"},
-            { field: "command", flex: 1},
-        ];
-
-        const imageGridOptions = {
-            columnDefs: imageColumnDefs,
-            defaultColDef: {resizable: true, sortable:true, filter:"agTextColumnFilter"},
-            rowData: [],
-            suppressRowClickSelection: false,
-            rowSelection: 'single',
-            onRowClicked: (event) => {
-                showCompressedImageDetails( event.data.outputFile,
-                                            event.data.outputSize,
-                                            event.data.compression,
-                                            event.data.fileName);
-            }
-
-        };
-
-
-        const imageGridDiv = document.querySelector('#imageGrid');
-        new agGrid.Grid(imageGridDiv, imageGridOptions);
-
-        // rest of electron app
-
-    const {ipcRenderer, shell} = require( 'electron' );
-
-
-
-    // create an abstraction to allow experimentation with different server implementations
-    // start is the 'server' communication control object for longer running tasks
-    const start = {
-        compressImagesTo : (inputFileName, outputFolder)=>{
-            ipcRenderer.send('app:compress-images-to', inputFileName, outputFolder);
-        },
-
-        compressImageInSitu : (inputFileName) => {
-            ipcRenderer.send('app:compress-images-insitu', inputFileName);
-        },
-
-        processSitemapTo : (sitemapUrl, outputFolder)=>{
-            ipcRenderer.send('app:process-sitemap-to', sitemapUrl, outputFolder);
-        },
-
-        processPageTo : (pageUrl, outputFolder)=>{
-            ipcRenderer.send('app:process-page-to', pageUrl, outputFolder);
-        }
-    }
-
-
-    document.getElementById( 'chooseFileToCompress' ).onclick = function() {
-        ipcRenderer.invoke('app:compress-choose-input-file');
-    }
-
-    document.getElementById( 'chooseOutputFolder' ).onclick = function() {
-        ipcRenderer.invoke('app:compress-choose-output-folder');
-    }
-    document.getElementById( 'compresssinglefile' ).onclick = function() {
-        const inputFileName = document.getElementById("inputfile").innerText;
-        if(inputFileName.length==0){
-            alert("You must choose an input file to compress");
-            return;
-        }
-        logGridOptions.api.setRowData([]);
-        startLoadingSpinner();
-        start.compressImageInSitu(inputFileName);
-    };
-
-    function startLoadingSpinner(){
-        document.querySelectorAll(".loading").forEach((elem)=>elem.style.display="block");
-    }
-
-    function stopLoadingSpinner(){
-        document.querySelectorAll(".loading").forEach((elem)=>elem.style.display="none");
-    }
-
-
-
-    document.getElementById( 'compresssinglefileTo' ).onclick = function() {
-        const inputFileName = document.getElementById("inputfile").innerText;
-        const outputFolder = document.getElementById("outputfolder").innerText;
-
-        if(inputFileName.trim().length==0){
-            alert("You must choose an input file to compress");
-            return;
-        }
-
-        if(outputFolder.trim().length==0){
-            alert("You must choose an output folder to save to");
-            return;
-        }
-
-        startLoadingSpinner();
-        logGridOptions.api.setRowData([]);
-
-        start.compressImagesTo(inputFileName, outputFolder)
-    };
-
-
-    document.getElementById( 'processitemap' ).onclick = function() {
-
-        const sitemapUrl = document.getElementById("sitemapurl").value;
-        const outputFolder = document.getElementById("outputfolder").innerText;
-
-        if(sitemapUrl.trim().length==0){
-            alert("You must input a sitemap url to process");
-            return;
-        }
-
-        if(outputFolder.trim().length==0){
-            alert("You must choose an output folder to save to");
-            return;
-        }
-
-        startLoadingSpinner();
-        logGridOptions.api.setRowData([]);
-
-        start.processSitemapTo(sitemapUrl, outputFolder)
-    }
-
-        document.getElementById( 'processpageurl' ).onclick = function() {
-
-            const pageUrl = document.getElementById("pageurl").value;
-            const outputFolder = document.getElementById("outputfolder").innerText;
-
-            if(pageUrl.trim().length==0){
-                alert("You must input a page url to process");
-                return;
-            }
-
-            if(outputFolder.trim().length==0){
-                alert("You must choose an output folder to save to");
-                return;
-            }
-
-            startLoadingSpinner();
-            logGridOptions.api.setRowData([]);
-
-            start.processPageTo(pageUrl, outputFolder)
-        }
-
-    function logMessages(messages){
-        logGridOptions.api.applyTransactionAsync({
-            add: messages
-        });
-    }
-
-
-    ipcRenderer.on('general-update', (event, messages)=>{
-        if(messages instanceof Array){
-            logMessages(messages);
-        }else{
-            const msg = {}
-            msg.timestamp = messages.timestamp ? messages.timestamp : Date.now();
-            msg.message = messages.msg ? messages.msg : messages
-            logMessages([msg]);
-        }
-    })
-
-    function getLogMessage(messageText){
-        const msg = {}
-        msg.timestamp = Date.now();
-        msg.message = messageText;
-        return msg;
-    }
-
-    ipcRenderer.on("main:stopped-q-processing",(event, message)=>{
-        logMessages([getLogMessage(message)]);
-        stopLoadingSpinner();
-    })
-
-    ipcRenderer.on('image-update', (event, anImage)=>{
-        document.getElementById("imagedetails").innerHTML=imageUpdateHTML(anImage);
-        stopLoadingSpinner();
-    })
-
-    ipcRenderer.on('chosen-input-file', (event, aFilePath)=>{
-        const fileName = document.getElementById("inputfile");
-        fileName.innerText = aFilePath;
-        if(aFilePath.trim()==""){
-            imgElem.src = "";
-            imgElem.style="display:none";
-            return;
-        }
-        const imgElem = document.getElementById("fileToCompress");
-        imgElem.src = aFilePath;
-        imgElem.style="display";
-        const pathParts = aFilePath.split("/");
-        const nameLink = document.getElementById("inputFileLink");
-        nameLink.innerText=pathParts[pathParts.length-1];
-        nameLink.href=aFilePath;
-    })
-
-    ipcRenderer.on('chosen-output-folder', (event, aFilePath)=>{
-        const fileName = document.getElementById("outputfolder");
-        fileName.innerText = aFilePath;
-    })
-
-    function openFolder(aPath){
-        if(aPath.startsWith("file://")){
-            aPath=aPath.replace("file://","");
-        }
-        shell.showItemInFolder(aPath);
-    }
-
-    function imageUpdateHTML(anImage) {
-
-        imageGridOptions.api.setRowData();
-
-        const imageDataRows=[];
-
-        // todo: order by outputfilesize
-        for (const command of anImage.commands) {
-
-            const filenameParts = command.details.outputFileName.split("/");
-            const imageData = {
-                fileName: filenameParts[filenameParts.length - 1],
-                status: command.details.status,
-                outputSize: command.details.outputFileSize,
-                compression: ((command.details.outputFileSize / anImage.contentLength) * 100).toFixed(2),
-                command: command.command,
-                outputFile: command.details.outputFileName
-            }
-
-            imageDataRows.push(imageData);
-
-        }
-
-        console.log("apply transaction");
-        imageGridOptions.api.applyTransactionAsync({
-            add: imageDataRows
-        }, ()=>{
-
-            imageGridOptions.api.sizeColumnsToFit();
-            imageGridOptions.columnApi.autoSizeColumn("status");
-            imageGridOptions.columnApi.autoSizeColumn("outputSize")
-            imageGridOptions.columnApi.autoSizeColumn("compression")
-            imageGridOptions.columnApi.autoSizeColumn("command")
-
-            imageGridOptions.columnApi.applyColumnState({
-                state: [
-                    {
-                        colId: 'outputSize',
-                        sort: 'asc'
-                    }
-                ]
-            });
-        });
-    }
-
-window.onresize = () => {
-    imageGridOptions.api.sizeColumnsToFit();
-    imageGridOptions.columnApi.autoSizeColumn("status");
-    imageGridOptions.columnApi.autoSizeColumn("outputSize")
-    imageGridOptions.columnApi.autoSizeColumn("compression")
-    imageGridOptions.columnApi.autoSizeColumn("command")
-    logGridOptions.api.sizeColumnsToFit();
-}
-
-</script>
+    </main>
+
+    <main id="options-panel" class="options-panel" role="tabpanel" aria-labelledby="options-tab" hidden>
+        <section class="card options-card">
+            <h2>Properties file</h2>
+            <p id="properties-file" class="properties-file">Loading…</p>
+            <div class="option-actions">
+                <button type="button" id="load-properties">Load…</button>
+                <button type="button" id="default-properties">Use default</button>
+            </div>
+            <form id="tool-options">
+                <div class="option-field">
+                    <label for="magick-path">ImageMagick executable</label>
+                    <input id="magick-path" type="text" placeholder="magick" spellcheck="false">
+                </div>
+                <div class="option-field">
+                    <label for="ffmpeg-path">FFmpeg executable</label>
+                    <input id="ffmpeg-path" type="text" placeholder="ffmpeg" spellcheck="false">
+                </div>
+                <div class="option-field">
+                    <label for="ffmpeg-library-path">FFmpeg library folder (optional)</label>
+                    <input id="ffmpeg-library-path" type="text" placeholder="/path/to/lib" spellcheck="false" aria-describedby="library-help">
+                    <p id="library-help" class="option-help">On macOS, this can point to the folder that contains FFmpeg’s shared libraries.</p>
+                </div>
+                <div class="option-field">
+                    <label class="checkbox-option">
+                        <input type="checkbox" id="process-images-while-scanning" aria-describedby="image-processing-help">
+                        Process images during page discovery
+                    </label>
+                    <p class="option-help" id="image-processing-help">Turn off to wait until all pages have been checked before downloading and compressing images.</p>
+                </div>
+                <div class="option-field">
+                    <label for="minimum-image-bytes">Minimum image size (bytes)</label>
+                    <input id="minimum-image-bytes" type="number" min="0" max="9007199254740991" step="1" required
+                           aria-describedby="minimum-image-help">
+                    <p class="option-help" id="minimum-image-help">50,000 bytes is 50 KB. Set 0 to include images of any size, including images with no reported size.</p>
+                </div>
+                <div class="option-actions">
+                    <button id="save-properties" class="primary" type="submit">Save</button>
+                    <button id="save-properties-as" type="button">Save as…</button>
+                </div>
+                <p id="options-message" class="options-message" role="status"></p>
+            </form>
+        </section>
+    </main>
+    <main id="help-panel" class="help-panel" role="tabpanel" aria-labelledby="help-tab" hidden>
+        <section class="card help-card" aria-labelledby="help-title">
+            <h2 id="help-title">Compression recipes</h2>
+            <p>Image Squishy tries several recipes for each image. Match the recipe names below to the Recipe column in your results.</p>
+            <p>ImageMagick strips metadata before encoding. In JPEG, quality 85 controls lossy encoding. In PNG, it sets lossless compression and filtering. Palette reduction can change colours, especially in gradients, and the output format controls which bit depths it supports.</p>
+            <div class="help-example">
+                <label for="help-input-format">Example input</label>
+                <select id="help-input-format">
+                    <option value="photo.jpg">JPEG photo</option>
+                    <option value="image.png">PNG image</option>
+                    <option value="animation.gif">Animated GIF</option>
+                </select>
+            </div>
+            <p>Choose Animated GIF to see the FFmpeg step followed by the ImageMagick command. Replace the example filenames with your own and use the executable paths from Options if needed.</p>
+            <p id="help-gif-workflow" hidden></p>
+            <div id="help-recipes" class="help-recipes"></div>
+        </section>
+    </main>
+    <dialog id="comparison-dialog" class="card comparison-dialog" aria-labelledby="comparison-title">
+        <header class="section-heading">
+            <h2 id="comparison-title"></h2>
+            <div class="comparison-actions">
+                <button id="save-compressed-image" type="button" class="primary" hidden>Save As…</button>
+                <form method="dialog"><button autofocus>Close</button></form>
+            </div>
+        </header>
+        <dl id="comparison-sources" class="comparison-sources" hidden>
+            <dt>Image URL</dt>
+            <dd><a id="comparison-image-url" target="_blank" rel="noopener noreferrer"></a></dd>
+            <dt>Source page</dt>
+            <dd><a id="comparison-page-url" target="_blank" rel="noopener noreferrer"></a></dd>
+        </dl>
+        <div class="comparison-images">
+            <figure>
+                <figcaption>Original <span id="comparison-original-size"></span></figcaption>
+                <div class="comparison-image">
+                    <img id="comparison-original" alt="Original image">
+                </div>
+            </figure>
+            <figure>
+                <figcaption>Compressed <span id="comparison-output-size"></span></figcaption>
+                <div class="comparison-image">
+                    <img id="comparison-output" alt="Compressed image">
+                    <p id="comparison-unavailable" hidden></p>
+                </div>
+            </figure>
+        </div>
+        <p id="comparison-save-status" role="status" class="comparison-save-status" hidden></p>
+    </dialog>
 </body>
 </html>

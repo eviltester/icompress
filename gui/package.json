@@ -1,7 +1,8 @@
 {
   "name": "icompressgui",
   "version": "1.0.0",
-  "description": "gui for icompress",
+  "productName": "Image Squishy",
+  "description": "Image Squishy desktop app",
   "main": "main.js",
   "scripts": {
     "test": "test",

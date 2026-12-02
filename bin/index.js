@@ -159,7 +159,7 @@ const scanner = new QueueBasedScanner.Scanner(rootFolder, forceactions);
 if(options.inputname){
 
     const parsed = Path.parse(options.inputname);
-    const fileName = parsed.name;
+    const fileName = parsed.base;
     const dir = "./" + parsed.dir;
 
     const inputImage = new ImageDetails.Image();
@@ -176,7 +176,10 @@ if(options.inputname){
         await Compress.compress(inputImage, true, true);
         console.log('compressed ' + fileName);
         process.exit(0);
-    })();
+    })().catch(error => {
+        console.error(error.message);
+        process.exit(1);
+    });
 
 }
 

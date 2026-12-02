@@ -72,6 +72,10 @@ class QManager{
         return reportLines.join("\n");
     }
 
+    count(qName) {
+        return this.Qs[qName].length;
+    }
+
     getItemsFromQueue(qName) {
         const queue = this.Qs[qName];
         return queue.map( (image) => image);

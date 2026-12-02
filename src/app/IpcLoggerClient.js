@@ -1,10 +1,12 @@
-const Ipc = require('node-ipc');
-const Events = require("../logging/Events");
+const { parentPort, workerData } = require('worker_threads');
+const Events = require("../logging/events");
 
 class IpcLoggerClient{
 
     constructor(clientId) {
-        this.ipc =  new Ipc.IPCModule();
+        if (workerData && workerData.guiJob) return;
+        const Ipc = require('node-ipc');
+        this.ipc = new Ipc.IPCModule();
         this.ipc.config.id = clientId;
         this.ipc.config.retry= 1500;
 
@@ -12,6 +14,7 @@ class IpcLoggerClient{
 
     connect(){
         const ipc=this.ipc;
+        if (!ipc) return;
         ipc.connectTo(
             'world',
             function(){
@@ -51,19 +54,40 @@ class IpcLoggerClient{
     }
 
     close(){
-        ipc.disconnect('world');
+        if (this.ipc) this.ipc.disconnect('world');
     }
 
     // when sending a message we can add whatever properties we want to it and they
     // will be received as properties on the data e.g. data.id, data.message, data.logMessage
     logMessage(message){
-        this.ipc.of.world.emit(
-            'app.message',
+        const isLog = message && message.type === Events.EventType.LOG;
+        const text = isLog ? (message.message || message.msg) : message;
+        if (!this.ipc) {
+            // Scans report aggregate progress independently of per-file logs.
+            if (workerData.guiJob === 'compress') {
+                parentPort.postMessage({ progress: String(text) });
+            }
+            return;
+        }
+
+        const aMsg =
             {
                 id      : this.ipc.config.id,
-                message : message,
-                logMessage : true
+                message : message
             }
+
+        if (isLog) {
+            aMsg.eventType = message.type;
+            aMsg.event = message;
+            aMsg.message = text;
+        }
+
+        // by default
+
+
+        this.ipc.of.world.emit(
+            'app.message',
+            aMsg
         );
     }
 

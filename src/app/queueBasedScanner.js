@@ -1,13 +1,14 @@
 const PageQueues = require("../queues/pageQueues");
 const ImageQueues = require("../queues/imageQueues.js");
+const { defaultMinimumImageBytes } = require('../shell/toolConfig');
 
 class Scanner{
 
-    constructor(rootFolder, forceActions) {
+    constructor(rootFolder, forceActions, onResult, onFailure) {
         this.forceActions = forceActions;
         this.rootFolder=rootFolder;
         this.pageQManager = new PageQueues.PageQueueManager();
-        this.imageQManager = new ImageQueues.ImageQueueManager(forceActions);
+        this.imageQManager = new ImageQueues.ImageQueueManager(forceActions, onResult, onFailure);
     }
 
     addPageToScan(aUrl){
@@ -24,21 +25,26 @@ class Scanner{
 
     }
 
-    startQueueProcessing(){
-        // Page Queue Intervals
-        const createImageFromUrl = (anImageUrl, aPageUrl)=>{
-            this.imageQManager.createImageFromUrl(anImageUrl, aPageUrl);
-        }
-        this.pageQManager.startPageProcessingQueue(createImageFromUrl, 100);
-//const reportOnPageQsInterval = setInterval(()=>{console.log(pageQManager.queues().reportOnQueueLengths())},500);
+    hasActiveWork() {
+        return this.pageQManager.queues().count(PageQueues.QueueNames.SCANNING) > 0
+            || this.imageQManager.hasActiveWork();
+    }
 
-// Image Queue Intervals
-        this.imageQManager.startCreateFolderStructureQProcessing(this.rootFolder, 100);
-        this.imageQManager.startFilterImagesQProcessing(50, 500);
-        this.imageQManager.startDownloadImageQProcessing(this.forceActions.download,500);
-        this.imageQManager.startCompressImageQProcessing(this.forceActions.compressffmpeg, this.forceActions.compressmagick, 1000);
-//const reportOnImageQsInterval = setInterval(()=>{console.log(imageQManager.queues().reportOnQueueLengths())},500);
+    startQueueProcessing({ processImagesWhileScanning = true, minimumImageBytes = defaultMinimumImageBytes } = {}) {
+        this.pageQManager.startPageProcessingQueue((imageUrl, pageUrl) => {
+            this.imageQManager.queueImage(imageUrl, pageUrl);
+        }, 100);
 
+        const imageQueueInterval = 25;
+        this.imageQManager.startImageHeaderQueueProcessing(() => {
+            return processImagesWhileScanning || this.pageQManager.allProcessingQueuesAreEmpty();
+        }, imageQueueInterval);
+        this.imageQManager.startFilterImagesQProcessing(minimumImageBytes, imageQueueInterval);
+        this.imageQManager.startCreateFolderStructureQProcessing(this.rootFolder, imageQueueInterval);
+        this.imageQManager.startDownloadImageQProcessing(this.forceActions.download, imageQueueInterval);
+        this.imageQManager.startCompressImageQProcessing(
+            this.forceActions.compressffmpeg, this.forceActions.compressmagick, imageQueueInterval
+        );
     }
 
     stopQueueProcessing(){

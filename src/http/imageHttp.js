@@ -1,52 +1,23 @@
-const HTTP = require("./httpWrapper");
-const ImageDetails = require("../domain/imageDetails");
-const Path = require('path');
+const HTTP = require('./httpWrapper');
+const { States } = require('../domain/imageDetails');
+const path = require('path');
 
-function getImageHeaders(img) {
-
-    //const img = {src:url};
-
-
-    return new Promise((resolve, reject) => {
-        img.setState(ImageDetails.States.FETCHING_HEADERS);
-
-        HTTP.getHeaders(img.getSrc()).
-        then(function(headers) {
-            img.setState(ImageDetails.States.FETCHED_HEADERS);
-            img.setContentLength(headers.get('content-length'));
-            img.setContentType(headers.get('Content-Type'));
-            resolve(img);
-        }).
-        catch((error)=>{
-            // todo: consider if setState should also allow a 'message', then the error report could be associated with the state change
-            img.setState(ImageDetails.States.ERROR_FETCHING_HEADERS);
-            img.addErrorReport(error);
-            reject({image: img, error: error});
-        });
-    });
+async function getImageHeaders(image) {
+    image.setState(States.FETCHING_HEADERS);
+    const headers = await HTTP.getHeaders(image.getSrc());
+    image.setContentLength(headers.get('content-length'));
+    image.setContentType(headers.get('content-type'));
+    image.setState(States.FETCHED_HEADERS);
+    return image;
 }
 
-function downloadImageFile(img, forceDownload) {
-
-    img.setState(ImageDetails.States.DOWNLOADING);
-
-    return new Promise((resolve, reject) => {
-        const downloadTo = img.getFileDirPath() + Path.sep + img.getOriginalFileName();
-        img.setFullFilePath(downloadTo);
-        HTTP.downloadFile(img.getSrc(), downloadTo, forceDownload).
-        then((response)=>{
-            img.setState(ImageDetails.States.DOWNLOADED);
-            resolve(img)
-        }).
-        catch((error)=>{
-            img.setState(ImageDetails.States.ERROR_DOWNLOADING);
-            reject(error);
-        });
-    });
-
+async function downloadImageFile(image, forceDownload) {
+    image.setState(States.DOWNLOADING);
+    const destination = path.join(image.getFileDirPath(), image.getOriginalFileName());
+    image.setFullFilePath(destination);
+    await HTTP.downloadFile(image.getSrc(), destination, forceDownload);
+    image.setState(States.DOWNLOADED);
+    return image;
 }
 
-module.exports= {
-    getImageHeaders,
-    downloadImageFile
-}
+module.exports = { getImageHeaders, downloadImageFile };

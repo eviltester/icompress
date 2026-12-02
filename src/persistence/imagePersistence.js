@@ -21,35 +21,8 @@ function createDirForUrlHostname(aUrl){
     });
 }
 
-function createDir(dir){
-    return new Promise((resolve, reject)=>{
-//        console.log("creating: "  + dir);
-        FS.stat(dir,(err,stats)=>{
-            let isFile=false;
-            let isDirectory=false;
-            if(stats!=undefined){
-                isFile= stats.isFile();
-                isDirectory=stats.isDirectory();
-            }
-
-            if(isFile){
-                reject("File exists where you want to create directory");
-            }
-
-            if(!isDirectory){
-                FS.mkdir(dir, { recursive: true }, (err)=>{
-                    if(err){
-                        reject(err);
-                    }
-
-                    resolve("created: "  + dir);
-                })
-            }
-            if(isDirectory){
-                resolve("directory exists: " + dir);
-            }
-        })
-    })
+function createDir(dir) {
+    return FS.promises.mkdir(dir, { recursive: true });
 }
 
 function combineIntoPath(...pathParts) {
@@ -79,53 +52,22 @@ function combineIntoUrlPath(...pathParts) {
     return combinedPath;
 }
 
-function createFolderStructureForImage(image, root) {
-    return new Promise((resolve, reject) => {
-        try {
-            image.setState(ImageDetails.States.CREATING_FOLDERS);
-            image.setRootFolder(root);
+async function createFolderStructureForImage(image, root) {
+    image.setState(ImageDetails.States.CREATING_FOLDERS);
+    image.setRootFolder(root);
 
-            //const urlToParse = img.src;
-            const urlToParse = image.getFoundOnPage();
+    const page = new Url(image.getFoundOnPage());
+    const directory = page.pathname.split('/').filter(Boolean).join('_') || '_root';
+    const source = new Url(image.getSrc());
+    const filename = source.pathname.split('/').pop();
+    if (!filename) throw new Error(`Image URL has no filename: ${source.href}`);
 
-            // create a page folder
-            const pathParts = new Url(urlToParse).pathname.split('/').filter(item => item !="");
-            let dir = pathParts.join('_');
-            // if it is root then make the path _root
-            if(dir.length==0){
-                dir="_root"
-            }
-
-            // create an image name folder
-            const fileNamePathParts = new Url(image.getSrc()).pathname.split('/');
-            const fileName = fileNamePathParts[fileNamePathParts.length - 1];
-            image.setOriginalFileName(fileName);
-
-            //console.log("creating dir " + dir);
-            console.log(Path.join(image.getRootFolder(),
-                dir,
-                image.getOriginalFileName()));
-            const fileDirPath = combineIntoPath(
-                                    image.getRootFolder(),
-                                    dir,
-                                    image.getOriginalFileName());
-
-            image.setFileDirPath(fileDirPath);
-            createDir(fileDirPath).then(msg => {
-                image.setState(ImageDetails.States.FILE_SYSTEM_IS_READY);
-                resolve(image);
-            }).catch(err =>{
-                image.setState(ImageDetails.States.ERROR_CREATING_FOLDERS);
-                image.addErrorReport(error);
-                reject(image);
-            })
-
-        }catch(error){
-            image.setState(ImageDetails.States.ERROR_CREATING_FOLDERS);
-            image.addErrorReport(error);
-            reject(image);
-        }
-    });
+    image.setOriginalFileName(filename);
+    const fileDirPath = combineIntoPath(root, directory, filename);
+    await createDir(fileDirPath);
+    image.setFileDirPath(fileDirPath);
+    image.setState(ImageDetails.States.FILE_SYSTEM_IS_READY);
+    return image;
 }
 
 function outputImageJsonFile(image) {

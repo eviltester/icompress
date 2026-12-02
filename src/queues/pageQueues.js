@@ -1,6 +1,6 @@
 const Queues = require("./qManager");
-const Persist = require("../persistence/imagePersistence");
 const Page = require("../domain/page");
+const { checkCancelled } = require('../app/scanCancellation');
 
 function PageQueueNamesEnum(){
     this.READY_TO_SCAN = "READY_TO_SCAN";
@@ -20,49 +20,28 @@ class PageQueueManager{
         this.pageQueues = new Queues.QManager(PageQNames);
     }
 
-    queueUpThePageURL(aUrl){
-        const page = new Page.Page(aUrl);
-
-        page.getDom().
-        then((page)=>{
-            Persist.createDirForUrlHostname(page.getUrl()).
-            then(msg =>
-                this.pageQueues.addToQueue(page, QueueNames.READY_TO_SCAN)
-            ).catch((error) => {throw error});
-
-        }).catch((error)=>{
-            this.pageQueues.addToQueue(page, QueueNames.ERROR_PROCESSING_PAGES);
-        });
+    queueUpThePageURL(url) {
+        this.pageQueues.addToQueue(new Page.Page(url), QueueNames.READY_TO_SCAN);
     }
 
-    processPageQueueToScan(imageProcessingCallBack){
+    async processPageQueueToScan(processImage) {
+        if (this.pageQueues.count(QueueNames.SCANNING) > 0) return;
+        const page = this.pageQueues.findFirstInQWhere(QueueNames.READY_TO_SCAN, () => true);
+        if (!page) return;
 
-        const page = this.pageQueues.findFirstInQWhere(QueueNames.READY_TO_SCAN, (page) => {
-            return page.getState() == Page.States.FOUND
-        });
-        if(page==null){ // nothing in the Queue waiting to be scanned
-            return;
-        }
-        page.setState(Page.States.SCANNING);
         this.pageQueues.moveFromQToQ(page, QueueNames.READY_TO_SCAN, QueueNames.SCANNING);
-
-        const imageScanningPromises = [];
-
-        const imageUrls = page.getAllImageUrlsFromDom();
-        for(const imageUrl of imageUrls){
-            imageScanningPromises.push(imageProcessingCallBack(imageUrl, page.getUrl()));
-        }
-
-        /*
-            wait for all imageProcessingCallBack promises to resolve
-            before setting state for page and moving to scanned
-            this will allow recovery in the future if we
-            save out queue states and details to allow stopping the script
-         */
-        Promise.allSettled(imageScanningPromises).then((values) => {
+        try {
+            await page.getDom();
+            page.setState(Page.States.SCANNING);
+            const urls = page.getAllImageUrlsFromDom();
+            checkCancelled();
+            for (const url of urls) processImage(url, page.getUrl());
             page.setState(Page.States.SCANNED);
             this.pageQueues.moveFromQToQ(page, QueueNames.SCANNING, QueueNames.SCANNED);
-        });
+        } catch (error) {
+            page.setState(Page.States.IN_ERROR);
+            this.pageQueues.moveFromQToQ(page, QueueNames.SCANNING, QueueNames.ERROR_PROCESSING_PAGES);
+        }
     }
 
     allProcessingQueuesAreEmpty(){

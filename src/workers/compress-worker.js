@@ -1,82 +1,27 @@
-// https://blog.logrocket.com/node-js-multithreading-what-are-worker-threads-and-why-do-they-matter-48ab102f8b10/
+const { parentPort, workerData } = require('worker_threads');
+const path = require('path');
+const { stat } = require('fs').promises;
+const ImageDetails = require('../domain/imageDetails');
+const Compress = require('../compression/imageCompression');
 
-const { workerData, parentPort } = require('worker_threads')
-const path = require('path')
+async function run() {
+    const { inputFile, outputFolder } = workerData;
+    const file = path.resolve(inputFile);
+    const info = await stat(file);
+    if (!info.isFile()) throw new Error('Choose a file to compress.');
 
-const ImageDetails = require("../domain/imageDetails");
-const ImageStates = ImageDetails.States;
-const Compress = require("../compression/imageCompression");
-const Persist = require("../persistence/imagePersistence");
-const FS = require('fs');
+    const image = new ImageDetails.Image();
+    image.setSrc(file);
+    image.setFullFilePath(file);
+    image.setOriginalFileName(path.basename(file));
+    image.setContentLength(info.size);
+    image.setState(ImageDetails.States.READY_TO_COMPRESS);
 
-const IpcLogging = require('../app/ipcLoggerClient');
-
-const ipcLogger = new IpcLogging.IpcLoggerClient("compress")
-ipcLogger.connect();
-
-function logMessage(message){
-    ipcLogger.logMessage(message);
+    await Compress.compressTo(image, outputFolder, true, true,
+        (compressionResult) => parentPort.postMessage({ compressionResult }));
+    parentPort.postMessage({ done: `Compressed ${path.basename(file)}.` });
 }
 
-function generalProgress(eventMessage){
-    logMessage(eventMessage);
-}
-
-function imageUpdate(image){
-    parentPort.postMessage({ imageUpdate: JSON.parse(JSON.stringify( image))})
-}
-
-function compressInSitu(anInputFile) {
-    return compressToFolder(anInputFile, undefined);
-}
-
-function compressToFolder(inputFile, outputFolder){
-    const parsed = path.parse(inputFile);
-    const fileName = parsed.base;
-    const dir = parsed.dir;
-
-    const inputImage = new ImageDetails.Image();
-    inputImage.setSrc(Persist.combineIntoPath("local" + inputFile));
-    inputImage.setFullFilePath(inputFile);
-    inputImage.setOriginalFileName(fileName);
-    inputImage.setState(ImageStates.READY_TO_COMPRESS);
-
-    // check file exists
-    FS.stat(inputFile, (err, stats)=>{
-        if(stats!=undefined){
-            inputImage.setContentLength(stats.size);
-
-            // imageQManager.addImageToCompressQueue(inputImage);
-            generalProgress('about to compress single file ' + inputImage.getFullFilePath());
-            Compress.compressTo(inputImage, outputFolder, true, true).
-            then((image) => {
-                generalProgress('Compressed ' + fileName);
-                //process.exit(0);
-                imageUpdate(image);
-                parentPort.postMessage({done: "Compressed " + inputFile})
-            }).catch((error) => {
-                parentPort.postMessage({error: error})
-            })
-        }else{
-            parentPort.postMessage({error: err})
-        }
-    });
-}
-
-
-
-parentPort.on("message", message => {
-    if (message.action === "exit") {
-        parentPort.postMessage({ exit: "exiting" });
-        parentPort.close();
-        ipcLogger.close();
-    }
-
-    if(message.action === "compressInSitu"){
-            compressInSitu(message.inputFile);
-    }
-
-    if(message.action === "compressTo"){
-            compressToFolder(message.inputFile, message.outputFolder);
-    }
+run().catch((error) => {
+    parentPort.postMessage({ error: error.message || error.errorReport?.message || 'Could not compress the image. See the log for details.' });
 });

@@ -1,8 +1,14 @@
-const exec = require('child_process').exec;
-const execSync = require('child_process').execSync;
+const { exec, execFile, execFileSync } = require('child_process');
 const FS = require('fs');
+const path = require('path');
+const { randomUUID } = require('crypto');
+const { signal, checkCancelled } = require('../app/scanCancellation');
+const { workerData } = require('worker_threads');
+const { readDefaultConfigSync, resolveTool } = require('./toolConfig');
 
-const IpcLogging = require('../app/ipcLoggerClient');
+const config = workerData?.toolConfig || readDefaultConfigSync();
+
+const IpcLogging = require('../app/IpcLoggerClient');
 
 const ipcLogger = new IpcLogging.IpcLoggerClient("compress")
 ipcLogger.connect();
@@ -26,11 +32,12 @@ function execPromise(command) {
 }
 
 function commandExists(command){
-    try{
-//        console.log(command)
-        execSync(command);
+    try {
+        const [program, ...args] = command.split(/\s+/);
+        const { executable, env } = resolveTool(program, config);
+        execFileSync(executable, args, { env, stdio: 'ignore', timeout: 5000 });
         return true;
-    }catch(err){
+    } catch {
         return false;
     }
 }
@@ -44,71 +51,53 @@ function exitIfCliToolNotInstalled(toolName, detectionCommand, installLink){
     }
 };
 
-function execParas(commandLineTemplate, params) {
-
-    // params is an object where each field is a param
-    const paramNames = Object.getOwnPropertyNames(params);
-    let commandLine = commandLineTemplate;
-
-    for(const paramName of paramNames){
-        commandLine = commandLine.split("${"+paramName+"}").join(params[paramName]);// parse the string and replace the template variables
-    }
-
-    //events.alertListeners(Events.newLogEvent(commandLine));
-    logMessage(commandLine);
-
+function execParas(template, params) {
+    checkCancelled();
+    // Templates are defined by the app. Pass file paths as arguments without shell parsing.
+    const tokens = template.match(/"[^"]*"|[^\s"]+/g);
+    const [command, ...args] = tokens.map(token => token.replace(/^"(.*)"$/, '$1')
+        .replace(/\$\{(\w+)\}/g, (_, key) => params[key]));
+    const { executable, env } = resolveTool(command, config);
+    logMessage([executable, ...args].join(' '));
     return new Promise((resolve, reject) => {
-
-            execPromise(commandLine).
-            then((result)=>{
-                    if(result!= undefined && result!=null && result.length>0) {
-                        logMessage(result);
-                        //events.alertListeners(Events.newLogEvent(result));
-                    }
-                    resolve(result)})
-                .catch((error)=>{
-                    logMessage("Error During Execution " + error);
-                    // events.alertListeners(
-                    //         Events.newLogEvent(
-                    //             "Error During Execution").setObject(error));
-                    reject(error)
-                });
-        }
-    );
+        const child = execFile(executable, args, { env, timeout: 120000 }, (error, stdout, stderr) => {
+            signal?.removeEventListener('abort', kill);
+            if (error) {
+                logMessage("Error During Execution " + error);
+                reject(stderr.trim() ? new Error(stderr.trim(), { cause: error }) : error);
+                return;
+            }
+            const result = stdout.trim();
+            if (result) logMessage(result);
+            resolve(result);
+        });
+        const kill = () => child.kill('SIGKILL');
+        signal?.addEventListener('abort', kill, { once: true });
+    });
 }
 
-function execIfForceOrNew(force, outputFileName,
+async function execIfForceOrNew(force, outputFileName,
                           commandName, commandLineTemplate, params){
 
-    if (typeof force === 'undefined') { force = false; }
-
-    alertMessage = (message) =>{
-            logMessage("execIfForceOrNew " + message);
-            // events.alertListeners(Events.newLogEvent("execIfForceOrNew"));
-            // events.alertListeners(Events.newLogEvent(message));
-        }
-
-    // do not run again if output already exists unless forced to run command
-    if(!force && FS.existsSync(outputFileName)){
-        const stats = FS.statSync(outputFileName);
-        const fileSizeInBytes = stats.size;
-        params.outputFileSize = fileSizeInBytes;
-        alertMessage("FILE EXISTS: skipping " + commandName + " compress for " + outputFileName);
-        return new Promise(resolve => resolve(
-            {command: commandLineTemplate, commandDetails: params, execResult: ""}));
+    checkCancelled();
+    if (!force && FS.existsSync(outputFileName)) {
+        params.outputFileSize = (await FS.promises.stat(outputFileName)).size;
+        logMessage(`FILE EXISTS: skipping ${commandName} compress for ${outputFileName}`);
+        return { command: commandLineTemplate, commandDetails: params, execResult: '' };
     }
 
-    return new Promise((resolve, reject)=>{
-        execParas(commandLineTemplate, params)
-            .then((result)=>{
-                const stats = FS.statSync(outputFileName);
-                const fileSizeInBytes = stats.size;
-                params.outputFileSize = fileSizeInBytes;
-                resolve({command: commandLineTemplate, commandDetails: params, execResult: result})
-            }).catch((error)=> {
-                reject(error);
-            })
-    });
+    const { dir, ext } = path.parse(outputFileName);
+    const temporaryFile = path.join(dir, `.icompress-${randomUUID()}${ext}`);
+    try {
+        const result = await execParas(commandLineTemplate, { ...params, outputFileName: temporaryFile });
+        const stats = await FS.promises.stat(temporaryFile);
+        checkCancelled();
+        await FS.promises.rename(temporaryFile, outputFileName);
+        params.outputFileSize = stats.size;
+        return { command: commandLineTemplate, commandDetails: params, execResult: result };
+    } finally {
+        await FS.promises.rm(temporaryFile, { force: true });
+    }
 }
 
 

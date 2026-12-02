@@ -1,118 +1,79 @@
-// https://github.com/matthew-andrews/isomorphic-fetch
 const fetch = require('isomorphic-fetch');
-
-//https://github.com/jsdom/jsdom
-const { JSDOM } = require("jsdom");
-
-// https://nodejs.org/api/fs.html
+const { JSDOM } = require('jsdom');
 const FS = require('fs');
+const { randomUUID } = require('crypto');
+const { pipeline } = require('stream/promises');
+const { signal, checkCancelled } = require('../app/scanCancellation');
+const { IpcLoggerClient } = require('../app/IpcLoggerClient');
 
-// https://www.npmjs.com/package/jsdom
-// https://medium.com/@bretcameron/how-to-build-a-web-scraper-using-javascript-11d7cd9f77f2
+const logger = new IpcLoggerClient('httpWrapper');
+logger.connect();
 
-const IpcLogging = require('../app/ipcLoggerClient');
-
-const ipcLogger = new IpcLogging.IpcLoggerClient("httpWrapper")
-ipcLogger.connect();
-
-function logMessage(message){
-    console.log(message);
-    ipcLogger.logMessage(message);
+function request(url, options) {
+    checkCancelled();
+    return fetch(url, { timeout: 30000, signal, ...options });
 }
 
-// a downloadFile method which... given a url and an output path downloads the file and writes it to disk
-function downloadFile(fromUrl, toFilePath, forceDownload) {
+function requireOK(response, url) {
+    if (response.ok) return response;
+    response.body?.destroy();
+    const error = new Error(`HTTP ${response.status} for ${url}`);
+    error.statusCode = response.status;
+    throw error;
+}
 
-    if (typeof forceDownload === 'undefined') { forceDownload = false; }
+async function fetchOK(url, options) {
+    return requireOK(await request(url, options), url);
+}
 
-    if(forceDownload){
-        return promiseToDownloadFile(fromUrl, toFilePath);
+async function downloadFile(url, file, forceDownload = false) {
+    if (!forceDownload) {
+        const info = await FS.promises.stat(file).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+        });
+        if (info && info.isFile()) return;
     }
 
-    // do not download again if already exists
-    // if(FS.existsSync(toFilePath)){
-    //     logMessage("FILE EXISTS: skipping download for " + toFilePath);
-    //     return new Promise(resolve => resolve({}));
-    // }
-
-    return new Promise((resolve, reject)=>{
-        FS.stat(toFilePath, (err,stats)=>{
-            isFile=false;
-            if(stats!=undefined){
-                isFile=stats.isFile();
-            }
-
-            if(isFile){
-                logMessage("FILE EXISTS: skipping download for " + toFilePath);
-                resolve({});
-            }
-
-            if(!isFile){
-                promiseToDownloadFile(fromUrl, toFilePath).
-                then(response => resolve(response)).
-                catch(error => reject(error));
-            }
-        })
-    })
-
-
-
+    logger.logMessage(`Downloading ${url}`);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(abort, 30000);
+    const temporaryFile = `${file}.${randomUUID()}.download`;
+    try {
+        const response = await fetchOK(url, { signal: controller.signal });
+        await pipeline(response.body, FS.createWriteStream(temporaryFile, { flags: 'wx' }));
+        checkCancelled();
+        await FS.promises.rename(temporaryFile, file);
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        await FS.promises.rm(temporaryFile, { force: true });
+    }
 }
 
-function promiseToDownloadFile(fromUrl, toFilePath){
-    return new Promise((resolve, reject) => {
-        logMessage("Downloading " + fromUrl);
-        const fileStream = FS.createWriteStream(toFilePath);
-        fetch(fromUrl).
-        then((response)=>{
-            response.body.pipe(fileStream);
-            response.body.on("error", reject);
-            fileStream.on("finish", resolve);
-            resolve(response)
-        }).
-        catch((error)=>{
-            logMessage("Error Downloading " + fromUrl);
-            logMessage(error);
-            reject(error);
-        });
-    });
+async function getDomFromUrl(url) {
+    const response = await fetchOK(url);
+    return new JSDOM(await response.text(), { url: response.url });
 }
 
-function getDomFromUrl(url){
-
-    logMessage("Getting URL  "  + url);
-
-    return new Promise((resolve, reject) => {
-
-        fetch(url).then((response) =>{
-            return response.text();
-        }).then((text)=>{
-            resolve(new JSDOM(text))
-        }).catch((error)=>{
-            logMessage("could not GET " + url);
-            logMessage(error);
-            reject(error);
-        })
-    });
+async function getHeaders(url) {
+    return (await fetchOK(url, { method: 'HEAD' })).headers;
 }
 
-function getHeaders(url) {
-    return new Promise((resolve, reject) => {
-        logMessage("Checking Headers for URL  "  + url);
-        fetch(url, {method: 'HEAD'}).
-        then(function(response) {
-            //console.log(response.headers);
-            resolve(response.headers);
-        }).
-        catch((error)=>{
-            logMessage("Error Checking Headers for URL  "  + url);
-            reject(error);
-        });
-    });
+async function checkSitemapHeaders(url) {
+    // Follow redirects with HEAD, including 303, which node-fetch would change to GET.
+    let target = url;
+    for (let redirects = 0; ; redirects++) {
+        const response = await request(target, { method: 'HEAD', redirect: 'manual' });
+        const location = response.headers.get('location');
+        if (redirects === 10 || !location || ![301, 302, 303, 307, 308].includes(response.status)) {
+            requireOK(response, target);
+            return;
+        }
+        response.body?.destroy();
+        target = new URL(location, target).href;
+    }
 }
 
-module.exports = {
-    downloadFile,
-    getDomFromUrl,
-    getHeaders
-}
+module.exports = { downloadFile, getDomFromUrl, getHeaders, checkSitemapHeaders };

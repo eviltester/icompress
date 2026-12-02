@@ -1,6 +1,5 @@
 const HTTP = require("../http/httpWrapper");
-const Persist = require("../persistence/imagePersistence");
-const IpcLogging = require('../app/ipcLoggerClient');
+const IpcLogging = require('../app/IpcLoggerClient');
 
 function PageStatesEnum(){
     this.INITIALISED = "INITIALISED";
@@ -47,6 +46,10 @@ class Page{
         return this.#url;
     }
 
+    getErrorReport() {
+        return this.#errorReport;
+    }
+
     getState() {
         return this.#state;
     }
@@ -64,43 +67,42 @@ class Page{
         this.#ipcLogger.logMessage(message);
     }
 
-    getDom() {
-        this.logMessage("getting page " + this.#url);
-        return new Promise((resolve, reject) => {
-            HTTP.getDomFromUrl(this.#url).
-            then((dom)=>{
-                this.logMessage("got page")
-                this.#state=States.FOUND;
-                this.#dom =dom;
-                resolve(this);}).
-            catch((error)=>{
-                this.#state="IN_ERROR";
-                this.#errorReport = error;
-                reject(this);})
-        });
+    async getDom() {
+        this.logMessage("Getting page " + this.#url);
+        try {
+            this.#dom = await HTTP.getDomFromUrl(this.#url);
+            this.setState(States.FOUND);
+            return this;
+        } catch (error) {
+            this.#errorReport = error;
+            this.setState(States.IN_ERROR);
+            throw error;
+        }
     }
 
     getAllImageUrlsFromDom(){
-        const imageUrls = [];
-
-        const imgs=this.#dom.window.document.querySelectorAll("img");
-        for(const imageNode of imgs) {
-            let imageUrl = imageNode.getAttribute("src");
-            let divider = "";
-            if (!imageUrl.startsWith("/")) {
-                divider = "/";
+        const imageUrls = new Set();
+        try {
+            const document = this.#dom.window.document;
+            for (const image of document.querySelectorAll('img[src]')) {
+                const src = image.getAttribute('src').trim();
+                if (!src) continue;
+                try {
+                    const url = new URL(src, document.baseURI);
+                    if (url.protocol === 'http:' || url.protocol === 'https:') {
+                        url.hash = '';
+                        imageUrls.add(url.href);
+                    }
+                } catch {
+                    // Ignore malformed image URLs without dropping the whole page.
+                }
             }
-            if (!imageUrl.includes(":/")) {
-                // image is relative
-                imageUrl = Persist.combineIntoUrlPath(this.#url, divider, imageUrl);
-                //imageUrl = this.#url + divider + imageUrl;
-            }
-            imageUrls.push(imageUrl);
+        } finally {
+            this.#dom.window.close();
+            this.#dom = undefined;
         }
-
-        this.#imageUrls = imageUrls;
-
-        return imageUrls;
+        this.#imageUrls = [...imageUrls];
+        return this.#imageUrls;
     }
 
 }

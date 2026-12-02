@@ -9,9 +9,11 @@ const ImageHTTP = require("../http/imageHttp");
 const ImageStates = ImageDetails.States;
 const CompressImage = require("../compression/imageCompression");
 const Persist = require("../persistence/imagePersistence");
+const { signal } = require('../app/scanCancellation');
 
 function ImageQueueNamesEnum(){
-    this.IMAGES_TO_SCAN = "IMAGES_TO_SCAN"; // inmage to get header and see if we should scan
+    this.IMAGES_TO_SCAN = "IMAGES_TO_SCAN";
+    this.FETCHING_IMAGE_HEADERS = "FETCHING_IMAGE_HEADERS";
     this.IMAGES_TO_PROCESS = "IMAGES_TO_PROCESS";   // found images, ready to evaluate if should download or not - possibly "DECIDE_DOWNLOAD_OR_NOT:
     this.IMAGES_TO_DOWNLOAD = "IMAGES_TO_DOWNLOAD"; // images which are big enough to process and download them
     this.DOWNLOADING_IMAGES = "DOWNLOADING_IMAGES"; // images we are currently downloading
@@ -26,10 +28,12 @@ const QueueNames = new ImageQueueNamesEnum();
 
 class ImageQueueManager{
 
-    constructor(forceActionsSettings){
+    constructor(forceActionsSettings, onResult, onFailure){
         const ImageQNames = Object.getOwnPropertyNames(QueueNames);
         this.imageQueues = new Queues.QManager(ImageQNames);
         this.forceactions = forceActionsSettings;
+        this.onResult = onResult;
+        this.onFailure = onFailure;
     }
 
     queues(){
@@ -38,6 +42,8 @@ class ImageQueueManager{
 
     allProcessingQueuesAreEmpty(){
         return this.imageQueues.allGivenQueuesAreEmpty([
+            QueueNames.IMAGES_TO_SCAN,
+            QueueNames.FETCHING_IMAGE_HEADERS,
             QueueNames.IMAGES_TO_DOWNLOAD,
             QueueNames.IMAGES_TO_PROCESS,
             QueueNames.IMAGES_TO_COMPRESS,
@@ -50,27 +56,43 @@ class ImageQueueManager{
         Persist.outputImageJsonFiles(this.imageQueues.getItemsFromQueue(QueueNames.COMPRESSED_IMAGES));
     }
 
-    // decided not to add this into the PageQueueManager because it is an Image Processing function, so passed it in as a callback
-    createImageFromUrl(anImageUrl, aPageUrl){
-        return new Promise((resolve, reject) => {
+    queueImage(url, pageUrl) {
+        const image = new ImageDetails.Image();
+        image.setSrc(url);
+        image.setFoundOnPageUrl(pageUrl);
+        this.imageQueues.addToQueue(image, QueueNames.IMAGES_TO_SCAN);
+    }
 
-            const img = new ImageDetails.Image();
-            img.setSrc(anImageUrl);
-            img.setFoundOnPageUrl(aPageUrl);
+    async fetchImageHeaders(image) {
+        this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_SCAN, QueueNames.FETCHING_IMAGE_HEADERS);
+        try {
+            await ImageHTTP.getImageHeaders(image);
+            this.imageQueues.moveFromQToQ(image, QueueNames.FETCHING_IMAGE_HEADERS, QueueNames.IMAGES_TO_PROCESS);
+        } catch (error) {
+            this.recordFailure(image, QueueNames.FETCHING_IMAGE_HEADERS, ImageStates.ERROR_FETCHING_HEADERS, 'Image headers', error);
+        }
+    }
 
-            // todo: check if json file has been downloaded if so we don't need to reprocess headers unless forced to
+    startImageHeaderQueueProcessing(canFetchHeaders, everyMilliseconds) {
+        this.imageHeadersInterval = setInterval(() => {
+            if (!canFetchHeaders()) return;
+            const capacity = 8 - this.imageQueues.count(QueueNames.FETCHING_IMAGE_HEADERS);
+            for (let slot = 0; slot < capacity; slot++) {
+                const image = this.imageQueues.findFirstInQWhere(QueueNames.IMAGES_TO_SCAN, () => true);
+                if (!image) break;
+                this.fetchImageHeaders(image);
+            }
+        }, everyMilliseconds);
+    }
 
-            ImageHTTP.getImageHeaders(img)
-                .then((img) => {
-                    this.imageQueues.addToQueue(img, QueueNames.IMAGES_TO_PROCESS);
-                    resolve(img);
-                }).catch((errorDetails) => {
-                this.imageQueues.addToQueue(img, QueueNames.ERROR_PROCESSING_IMAGES);
-                //console.log("image error");
-                //console.log(errorDetails.error)
-                reject(errorDetails.image)
-            });
-        });
+    recordFailure(image, queue, state, stage, error) {
+        image.setState(state);
+        image.addErrorReport(error);
+        this.imageQueues.moveFromQToQ(image, queue, QueueNames.ERROR_PROCESSING_IMAGES);
+        if (!signal?.aborted) {
+            const detail = String(error?.message || error).split(/\r?\n/)[0];
+            this.onFailure?.(`${stage} failed for ${image.getSrc()}: ${detail}`);
+        }
     }
 
     addImageToCompressQueue(img){
@@ -83,7 +105,7 @@ class ImageQueueManager{
                         (image) => {return image.getState()==state})
     }
 
-    filterImagesAndAddToDownloadQueue(maxK){
+    filterImagesAndAddToDownloadQueue(minimumBytes){
 
         const image = this.findFirstImageWithState(ImageStates.FETCHED_HEADERS, QueueNames.IMAGES_TO_PROCESS);
         if(image==null){
@@ -92,7 +114,7 @@ class ImageQueueManager{
 
         image.setState(ImageStates.SHOULD_DOWNLOAD_EVALUATION);
 
-        if(image.getContentLength()>=(maxK*1000)){
+        if (minimumBytes === 0 || Number(image.getContentLength()) >= minimumBytes) {
             image.setState(ImageStates.WILL_DOWNLOAD);
             this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_PROCESS, QueueNames.IMAGES_TO_DOWNLOAD);
         }else{
@@ -101,78 +123,58 @@ class ImageQueueManager{
         }
     }
 
-    processCompressImagesQ(forceCompressFFmpeg, forceCompressMagick){
+    async processCompressImagesQ(forceCompressFFmpeg, forceCompressMagick) {
+        if (this.imageQueues.count(QueueNames.COMPRESSING_IMAGES) > 0) return;
+        const image = this.findFirstImageWithState(ImageStates.READY_TO_COMPRESS, QueueNames.IMAGES_TO_COMPRESS);
+        if (!image) return;
 
-        const imageToCompress = this.findFirstImageWithState(ImageStates.READY_TO_COMPRESS,
-                                                            QueueNames.IMAGES_TO_COMPRESS);
-
-        if(imageToCompress==null){
-            return;
-        }
-        imageToCompress.setState(ImageStates.ABOUT_TO_COMPRESS);
-        this.imageQueues.moveFromQToQ(imageToCompress, QueueNames.IMAGES_TO_COMPRESS, QueueNames.COMPRESSING_IMAGES);
-
-        CompressImage.compress(imageToCompress, forceCompressFFmpeg, forceCompressMagick).
-        then((image)=>{
-            this.imageQueues.moveFromQToQ(image, QueueNames.COMPRESSING_IMAGES, QueueNames.COMPRESSED_IMAGES);
+        image.setState(ImageStates.ABOUT_TO_COMPRESS);
+        this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_COMPRESS, QueueNames.COMPRESSING_IMAGES);
+        try {
+            await CompressImage.compress(image, forceCompressFFmpeg, forceCompressMagick, this.onResult);
             Persist.outputImageJsonFile(image);
-        }).catch((image)=>{
-            this.imageQueues.moveFromQToQ(image, QueueNames.COMPRESSING_IMAGES, QueueNames.ERROR_PROCESSING_IMAGES)
-        });
-
-    };
-
-    processDownloadImagesQ(forceDownload){
-
-        const imageToDownload = this.findFirstImageWithState(
-                                                    ImageStates.AWAITING_DOWNLOAD,
-                                                    QueueNames.IMAGES_TO_DOWNLOAD);
-
-        if(imageToDownload==null){ // nothing in the Queue waiting to be downloaded
-            return;
+            this.imageQueues.moveFromQToQ(image, QueueNames.COMPRESSING_IMAGES, QueueNames.COMPRESSED_IMAGES);
+        } catch (error) {
+            if (signal?.aborted && image.commands.length) Persist.outputImageJsonFile(image);
+            const state = image.getState() === ImageStates.ERROR_FFMPEG_COMPRESS
+                ? ImageStates.ERROR_FFMPEG_COMPRESS : ImageStates.ERROR_IMAGEMAGICK_COMPRESS;
+            this.recordFailure(image, QueueNames.COMPRESSING_IMAGES, state, 'Compression', error);
         }
-
-        imageToDownload.setState(ImageStates.ABOUT_TO_DOWNLOAD);
-        this.imageQueues.moveFromQToQ(imageToDownload, QueueNames.IMAGES_TO_DOWNLOAD, QueueNames.DOWNLOADING_IMAGES);
-
-        //console.log(this.imageQueues.reportOnQueueContents(QueueNames.IMAGES_TO_DOWNLOAD));
-        ImageHTTP.downloadImageFile(imageToDownload, forceDownload).
-        then(()=>{
-            imageToDownload.setState(ImageStates.READY_TO_COMPRESS);
-            this.imageQueues.moveFromQToQ(imageToDownload,
-                                            QueueNames.DOWNLOADING_IMAGES,
-                                            QueueNames.IMAGES_TO_COMPRESS);
-        }).
-        catch((error)=> {
-            imageToDownload.setState(ImageStates.ERROR_DOWNLOADING);
-            imageToDownload.addErrorReport(error);
-            this.imageQueues.moveFromQToQ(imageToDownload,
-                                            QueueNames.DOWNLOADING_IMAGES,
-                                            QueueNames.ERROR_PROCESSING_IMAGES);
-        });
-
     }
 
+    async processDownloadImagesQ(forceDownload) {
+        if (this.imageQueues.count(QueueNames.DOWNLOADING_IMAGES) > 0) return;
+        const image = this.findFirstImageWithState(ImageStates.AWAITING_DOWNLOAD, QueueNames.IMAGES_TO_DOWNLOAD);
+        if (!image) return;
 
-    processQueueToCreateFolderStructure(rootFolder){
-        const imageToDownload = this.findFirstImageWithState(
-                                                ImageStates.WILL_DOWNLOAD,
-                                                QueueNames.IMAGES_TO_DOWNLOAD);
-
-        if(imageToDownload==null){ // nothing in the Queue waiting to be downloaded
-            return;
+        image.setState(ImageStates.ABOUT_TO_DOWNLOAD);
+        this.imageQueues.moveFromQToQ(image, QueueNames.IMAGES_TO_DOWNLOAD, QueueNames.DOWNLOADING_IMAGES);
+        try {
+            await ImageHTTP.downloadImageFile(image, forceDownload);
+            image.setState(ImageStates.READY_TO_COMPRESS);
+            this.imageQueues.moveFromQToQ(image, QueueNames.DOWNLOADING_IMAGES, QueueNames.IMAGES_TO_COMPRESS);
+        } catch (error) {
+            this.recordFailure(image, QueueNames.DOWNLOADING_IMAGES, ImageStates.ERROR_DOWNLOADING, 'Download', error);
         }
+    }
 
-        Persist.createFolderStructureForImage(imageToDownload, rootFolder).
-        then((image)=>{
+    async processQueueToCreateFolderStructure(rootFolder) {
+        const image = this.findFirstImageWithState(ImageStates.WILL_DOWNLOAD, QueueNames.IMAGES_TO_DOWNLOAD);
+        if (!image) return;
+
+        try {
+            await Persist.createFolderStructureForImage(image, rootFolder);
             image.setState(ImageStates.AWAITING_DOWNLOAD);
-            // no Qs to move
-        }).catch((image)=>{
-            this.imageQueues.moveFromQToQ(image,
-                                            QueueNames.IMAGES_TO_DOWNLOAD,
-                                            QueueNames.ERROR_PROCESSING_IMAGES)
-        });
+        } catch (error) {
+            this.recordFailure(image, QueueNames.IMAGES_TO_DOWNLOAD, ImageStates.ERROR_CREATING_FOLDERS, 'Output folder', error);
+        }
+    }
 
+    hasActiveWork() {
+        return this.imageQueues.count(QueueNames.FETCHING_IMAGE_HEADERS) > 0
+            || this.imageQueues.count(QueueNames.DOWNLOADING_IMAGES) > 0
+            || this.imageQueues.count(QueueNames.COMPRESSING_IMAGES) > 0
+            || Boolean(this.findFirstImageWithState(ImageStates.CREATING_FOLDERS, QueueNames.IMAGES_TO_DOWNLOAD));
     }
 
     startCreateFolderStructureQProcessing(rootFolder, everyMilliseconds){
@@ -222,6 +224,7 @@ class ImageQueueManager{
     }
 
     stopAllQueues(){
+        clearInterval(this.imageHeadersInterval);
         this.stopCompressImageQProcessing();
         this.stopCreateFolderStructureQProcessing();
         this.stopDownloadImageQProcessing();

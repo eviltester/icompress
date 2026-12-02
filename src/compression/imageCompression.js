@@ -14,10 +14,14 @@ const ImageStates = ImageDetails.States;
 const FFMPEG = require("../shell/ffmpegWrapper");
 const ImageMagick = require("../shell/imageMagickWrapper");
 const Persist = require("../persistence/imagePersistence");
+const { checkCancelled } = require('../app/scanCancellation');
+const { gifIntermediatePath } = require('./recipes');
+
+const Events = require("../logging/events");
 
 // todo: in the future allow custom commands to be added for images
 
-const IpcLogging = require('../app/ipcLoggerClient');
+const IpcLogging = require('../app/IpcLoggerClient');
 
 const ipcLogger = new IpcLogging.IpcLoggerClient("compress")
 ipcLogger.connect();
@@ -25,116 +29,84 @@ ipcLogger.connect();
 function logMessage(message){
     //events.alertListeners(Events.newLogEvent(message));
     //console.log(message);
-    ipcLogger.logMessage(message);
+    ipcLogger.logMessage(Events.newLogEvent(message));
 }
 
-function ffmpegCompress(imageToFFmpeg, inputFileName, outputFileName, forceCompress) {
-
-    imageToFFmpeg.setState(ImageStates.COMPRESSING_VIA_FFMPEG);
-
-    return new Promise((resolve, reject)=>{
-        FFMPEG.compress(inputFileName, outputFileName, forceCompress)
-            .then((result)=>{
-                imageToFFmpeg.setState(ImageStates.COMPRESSED_VIA_FFMPEG);
-                imageToFFmpeg.addCommand(result.command, result.commandDetails);
-                resolve(imageToFFmpeg)
-            }).catch((error)=> {
-            imageToFFmpeg.setState(ImageStates.ERROR_FFMPEG_COMPRESS);
-            imageToFFmpeg.addErrorReport(error);
-            reject(imageToFFmpeg);
-        })
-    });
-}
-
-function imageMagickCompress(imageToCompress, inputFileName, outputFileName, forceCompress) {
-
-    imageToCompress.setState(ImageStates.COMPRESSING_VIA_IMAGEMAGICK);
-
-    promises = [];
-    for(command of ImageMagick.applicableCommands(inputFileName)){
-        promises.push(
-            new Promise((resolve, reject)=>{
-                ImageMagick.compressUsingCommand(command, inputFileName, outputFileName, forceCompress)
-                    .then((result)=>{
-                        imageToCompress.setState(ImageStates.COMPRESSED_VIA_IMAGEMAGICK);
-                        imageToCompress.addCommand(result.command, result.commandDetails);
-                        resolve(imageToCompress);
-                    }).catch((error)=> {
-                        imageToCompress.setState(ImageStates.ERROR_IMAGEMAGICK_COMPRESS);
-                        imageToCompress.addErrorReport(error);
-                        reject(imageToCompress);
-                })
-            })
-        )
+async function ffmpegCompress(image, inputFile, outputFile, forceCompress) {
+    image.setState(ImageStates.COMPRESSING_VIA_FFMPEG);
+    try {
+        const result = await FFMPEG.compress(inputFile, outputFile, forceCompress);
+        image.setState(ImageStates.COMPRESSED_VIA_FFMPEG);
+        image.addCommand(result.command, result.commandDetails);
+        return image;
+    } catch (error) {
+        image.setState(ImageStates.ERROR_FFMPEG_COMPRESS);
+        image.addErrorReport(error);
+        throw error;
     }
-    return new Promise((resolve, reject)=> {
-        return Promise.allSettled(promises).then(
-            (fulfilled_rejected) => {
-                for (statusEntry of fulfilled_rejected) {
-                    if (statusEntry.status == "rejected") {
-                        reject(statusEntry.value);
-                    }
-                }
-                resolve(fulfilled_rejected[0].value)
-            }
-        )
-    });
-
 }
 
-function compress(imageToCompress, forceCompressFfmpeg, forceCompressImageMagick){
-    return compressTo(imageToCompress, undefined, forceCompressFfmpeg, forceCompressImageMagick);
-
-}
-
-function compressTo(imageToCompress, outputFilePath, forceCompressFfmpeg, forceCompressImageMagick){
-    const writtenImagePath = Path.parse(imageToCompress.getFullFilePath());
-    const pathPrefix = ""; // "./";
-
-    if(outputFilePath===undefined || outputFilePath===null){
-        outputFilePath = pathPrefix + writtenImagePath.dir;
-    }
-
-    // possibly use Path.relative() with "./" or preocess.cwd()
-    const inputFileName = pathPrefix + imageToCompress.getFullFilePath();
-    const outputFilePathParsed = Path.parse(outputFilePath);
-
-    Persist.createDir(outputFilePath);
-    const outputFileName = pathPrefix + outputFilePath + Path.sep + "ffmpeged-" + writtenImagePath.base;
-    const compressedFileName = pathPrefix + outputFilePath + Path.sep + "compressed-" +imageToCompress.getOriginalFileName();
-
-    logMessage("Starting Compress " + inputFileName);
-
-
-    return new Promise((resolve, reject)=>{
-
-        FS.readFile(imageToCompress.getFullFilePath(), (err, data)=>{
-            if(AnimatedGifDetector(data)){
-                ffmpegCompress(imageToCompress, inputFileName, outputFileName, forceCompressFfmpeg)
-                    .then((image) => {
-                        imageMagickCompress(imageToCompress, outputFileName, compressedFileName, forceCompressImageMagick)
-                            .then((image) => {
-                                resolve(image);
-                            })
-                            .catch((image) => {
-                                reject(image);
-                            });
-                    })
-                    .catch((image) => {
-                        reject(image);
-                    });
-            }else{
-                imageMagickCompress(imageToCompress, inputFileName, compressedFileName, forceCompressImageMagick).then((image) => {
-                    resolve(image);
-                }).catch((image) => {
-                    reject(image)
-                });
-            }
+async function imageMagickCompress(image, inputFile, outputFile, forceCompress, onResult) {
+    image.setState(ImageStates.COMPRESSING_VIA_IMAGEMAGICK);
+    let succeeded = false;
+    for (const command of ImageMagick.applicableCommands(inputFile)) {
+        checkCancelled();
+        let details;
+        try {
+            const result = await ImageMagick.compressUsingCommand(command, inputFile, outputFile, forceCompress);
+            details = result.commandDetails;
+            image.addCommand(result.command, details);
+            succeeded = true;
+        } catch (error) {
+            checkCancelled();
+            image.addErrorReport(error);
+            details = { status: 'FAILED', error: error.message };
+        }
+        onResult?.({
+            source: image.getFullFilePath(),
+            sourceUrl: image.getFoundOnPage() ? image.getSrc() : undefined,
+            sourcePageUrl: image.getFoundOnPage() || undefined,
+            originalSize: image.getContentLength(),
+            recipe: command.name,
+            outputFile: details.outputFileName,
+            outputSize: details.outputFileSize,
+            status: details.status,
+            error: details.error,
         });
-    });
+    }
+    if (!succeeded) {
+        image.setState(ImageStates.ERROR_IMAGEMAGICK_COMPRESS);
+        throw new Error(image.errorReport?.message || 'All compression variants failed.');
+    }
+    image.setState(ImageStates.COMPRESSED_VIA_IMAGEMAGICK);
+    return image;
 }
 
+function compress(imageToCompress, forceCompressFfmpeg, forceCompressImageMagick, onResult){
+    return compressTo(imageToCompress, undefined, forceCompressFfmpeg, forceCompressImageMagick, onResult);
 
+}
+
+async function compressTo(image, outputFolder, forceCompressFfmpeg, forceCompressImageMagick, onResult) {
+    checkCancelled();
+    const inputFile = Path.resolve(image.getFullFilePath());
+    const input = Path.parse(inputFile);
+    const destination = outputFolder == null ? input.dir : Path.resolve(outputFolder);
+    await Persist.createDir(destination);
+
+    const outputFile = Path.join(destination, 'compressed-' + image.getOriginalFileName());
+    logMessage("Starting Compress " + inputFile);
+
+    const data = await FS.promises.readFile(inputFile);
+    checkCancelled();
+    image.setContentLength(data.length);
+    if (AnimatedGifDetector(data)) {
+        const intermediate = gifIntermediatePath(inputFile, destination);
+        await ffmpegCompress(image, inputFile, intermediate, forceCompressFfmpeg);
+        return imageMagickCompress(image, intermediate, outputFile, forceCompressImageMagick, onResult);
+    }
+    return imageMagickCompress(image, inputFile, outputFile, forceCompressImageMagick, onResult);
+}
 
 module.exports={
     ffmpeg: ffmpegCompress,
