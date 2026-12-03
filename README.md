@@ -52,13 +52,46 @@ appear in the grid, and the app continues with unfinished pages and images.
 On older scans, Image Squishy can reuse results from matching per-image
 JSON files once it has rediscovered the images.
 
+## WebP images
+
+Image Squishy can open WebP files and generate lossy and lossless WebP
+variants. Animated WebP is compressed as an animation. Website scans also
+find WebP candidates in responsive image markup, including sources declared
+with the `image/webp` media type.
+
+Restart a saved scan to try the new recipes on its downloaded images. Start
+from scratch to rediscover responsive WebP sources on pages the earlier scan
+already visited.
+
 ## Compare images
+
+**Grouped compression results** shows one row per image with its best
+percentage reduction and a **Done** filter. Select a row to see that image’s
+variants in **Compression results**. Choose **Show all** to return to all
+images. Drag the divider between the tables to resize them. Each table title
+shows the number of rows matching the current filters and the total row count.
 
 Open a result to compare the original and compressed image. Drag the corner
 of the popup to resize it or choose **Maximize**. Both images fit to their
 panes at up to their native size. Use the zoom buttons or scroll over an
 image to zoom, then move the pointer over either image to pan both. You can
 also use the arrow keys while an image pane has keyboard focus.
+
+## Copy the image save audit
+
+Use **Save As…** in an image comparison to save the variant you want to use.
+For a web image, the suggested name comes from the image URL. If the format
+changed, the suggestion uses the new file extension.
+The save marks all rows for that image as **Done**. For a website scan, the
+mark is saved with the session.
+Open **Audit list** in the app header and select **Copy audit list** to paste
+the history into an AI prompt. Each line shows the UTC date and time, the
+original image URL (or the original path for a local image), and the path you
+saved the compressed image to.
+
+The audit is stored as `image-save-audit.txt` in the app's data folder and is
+available after you reopen Image Squishy. Choose **Clear audit list** to erase
+the history and start a new list.
 
 ## Desktop settings
 

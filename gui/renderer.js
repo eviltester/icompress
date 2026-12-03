@@ -1,9 +1,9 @@
 const agGrid = require('ag-grid-community');
-const { ipcRenderer, shell } = require('electron');
+const { clipboard, ipcRenderer, shell } = require('electron');
 const { basename, dirname } = require('path');
 const { pathToFileURL } = require('url');
 const { setupComparisonViewport } = require('./comparisonViewport');
-const { applicableImageMagickRecipes, animatedGifRecipe, imageMagickOutputPath, gifIntermediatePath } =
+const { applicableImageMagickRecipes, imageMagickRecipes, animatedGifRecipe, imageMagickOutputPath, gifIntermediatePath } =
     require('../src/compression/recipes');
 
 const byId = id => document.getElementById(id);
@@ -15,6 +15,7 @@ const pauseButton = byId('pause-scan');
 const operationButtons = ['compresssinglefile', 'compresssinglefileTo', 'processitemap', 'processpageurl', 'resume-saved-scan']
     .map(byId);
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const percentage = new Intl.NumberFormat(undefined, { style: 'percent', maximumFractionDigits: 2 });
 const clock = new Intl.DateTimeFormat(undefined, {
     month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit',
 });
@@ -23,8 +24,10 @@ let busy = false;
 let checkingTools = false;
 let choosingScanMode = false;
 const resultRows = new Map();
+const imageResultIds = new Map();
 const pendingResultIds = new Set();
 const doneImages = new Set();
+let resultGeneration = 0;
 let resultFlushTimer;
 let logSequence = 0;
 let logRows = [];
@@ -33,12 +36,17 @@ let currentScan;
 let reviewSession;
 let previewOutput;
 let deferredPreview;
+let selectedResultImage;
 
 function formatBytes(bytes) {
     if (!Number.isFinite(bytes)) return '—';
     if (bytes >= 1024 ** 2) return number.format(bytes / 1024 ** 2) + ' MB';
     if (bytes >= 1024) return number.format(bytes / 1024) + ' KB';
     return number.format(bytes) + ' B';
+}
+
+function formatReduction({ value }) {
+    return Number.isFinite(value) ? percentage.format(value / 100) : '—';
 }
 
 function updatePreview(source, result) {
@@ -81,12 +89,21 @@ function setComparisonSaveStatus(message) {
 saveCompressed.onclick = async () => {
     const selected = comparisonResult;
     if (selected?.status !== 'COMPRESSED' || !selected.outputFile) return;
+    const imageKey = selected.sourceUrl || selected.source;
+    const session = reviewSession;
+    const generation = resultGeneration;
     saveCompressed.disabled = true;
     setComparisonSaveStatus('');
     try {
-        const destination = await ipcRenderer.invoke('app:save-compressed-image', selected.outputFile);
-        if (comparisonResult === selected && destination) {
-            setComparisonSaveStatus('Saved to ' + destination);
+        const saved = await ipcRenderer.invoke('app:save-compressed-image', selected.outputFile, imageKey);
+        if (!saved) return;
+        const sameResults = session ? session === reviewSession : generation === resultGeneration;
+        if (sameResults && !saved.reviewError) setImageDone(imageKey, true);
+        if (comparisonResult === selected) {
+            const messages = ['Saved to ' + saved.destination];
+            if (saved.auditError) messages.push('Could not update the audit list. ' + saved.auditError);
+            if (saved.reviewError) messages.push('Could not mark the image as Done. ' + saved.reviewError);
+            setComparisonSaveStatus(messages.join('. '));
         }
     } catch (error) {
         if (comparisonResult === selected) {
@@ -159,34 +176,108 @@ comparisonDialog.addEventListener('close', () => {
     compressedImage.removeAttribute('src');
 });
 
+const auditDialog = byId('save-audit-dialog');
+const auditEntries = byId('save-audit-entries');
+const auditStatus = byId('save-audit-status');
+const copyAudit = byId('copy-save-audit');
+const clearAudit = byId('clear-save-audit');
+let auditRequest = 0;
+let auditLoading = false;
+let auditClearing = false;
+
+function updateAuditButtons() {
+    const disabled = auditLoading || auditClearing || !auditEntries.value;
+    copyAudit.disabled = disabled;
+    clearAudit.disabled = disabled;
+}
+
+async function loadSaveAudit(message) {
+    const request = ++auditRequest;
+    auditLoading = true;
+    updateAuditButtons();
+    auditStatus.textContent = 'Loading saved images…';
+    try {
+        const text = await ipcRenderer.invoke('app:read-save-audit');
+        if (request !== auditRequest) return;
+        auditEntries.value = text;
+        auditStatus.textContent = message ?? (text ? '' : 'Use Save As on a compressed image to add an entry.');
+    } catch (error) {
+        if (request !== auditRequest) return;
+        auditEntries.value = '';
+        const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+        auditStatus.textContent = 'Could not read the audit list. ' + message;
+    } finally {
+        if (request === auditRequest) {
+            auditLoading = false;
+            updateAuditButtons();
+        }
+    }
+}
+
+byId('open-save-audit').onclick = () => {
+    auditDialog.showModal();
+    loadSaveAudit();
+};
+
+copyAudit.onclick = () => {
+    try {
+        clipboard.writeText(auditEntries.value);
+        auditStatus.textContent = 'Audit list copied.';
+    } catch (error) {
+        auditStatus.textContent = 'Could not copy the audit list. ' + error.message;
+    }
+};
+
+clearAudit.onclick = async () => {
+    auditClearing = true;
+    updateAuditButtons();
+    try {
+        if (await ipcRenderer.invoke('app:clear-save-audit')) await loadSaveAudit('Audit list cleared.');
+    } catch (error) {
+        const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+        auditStatus.textContent = 'Could not clear the audit list. ' + message;
+    } finally {
+        auditClearing = false;
+        updateAuditButtons();
+    }
+};
+
+ipcRenderer.on('main:save-audit-updated', () => {
+    if (auditDialog.open) loadSaveAudit();
+});
+
 const resultStatuses = {
     DELETED: 'Unchanged',
     COMPRESSED: 'Smaller',
     FAILED: 'Failed',
 };
-class StatusFilter {
-    init({ filterChangedCallback }) {
+class CheckboxFilter {
+    init({ colDef, filterChangedCallback, options, valueGetter }) {
+        this.valueGetter = valueGetter;
         this.gui = document.createElement('div');
-        this.gui.className = 'status-filter';
+        this.gui.className = 'checkbox-filter';
         this.gui.setAttribute('role', 'group');
-        this.gui.setAttribute('aria-label', 'Filter by compression status');
+        this.gui.setAttribute('aria-label', 'Filter by ' + (colDef.headerName || colDef.field));
 
-        const addOption = (labelText, onChange) => {
+        const addOption = (container, labelText, onChange) => {
             const label = document.createElement('label');
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
             checkbox.checked = true;
             checkbox.addEventListener('change', onChange);
             label.append(checkbox, labelText);
-            this.gui.append(label);
+            container.append(label);
             return checkbox;
         };
-        this.all = addOption('Select all', () => {
+        this.all = addOption(this.gui, 'Select all', () => {
             this.setModel(this.all.checked ? null : { values: [] });
             filterChangedCallback();
         });
-        this.options = new Map(Object.entries(resultStatuses).map(([status, label]) => [
-            status, addOption(label, () => {
+        const list = document.createElement('div');
+        list.className = 'checkbox-filter-options';
+        this.gui.append(list);
+        this.options = new Map(options.map(([value, label]) => [
+            value, addOption(list, label, () => {
                 this.updateSelectAll();
                 filterChangedCallback();
             }),
@@ -201,18 +292,18 @@ class StatusFilter {
         return !this.all.checked;
     }
 
-    doesFilterPass({ data }) {
-        return this.options.get(data.status)?.checked === true;
+    doesFilterPass({ node }) {
+        return this.options.get(this.valueGetter(node))?.checked === true;
     }
 
     getModel() {
         if (!this.isFilterActive()) return null;
-        return { values: [...this.options.keys()].filter(status => this.options.get(status).checked) };
+        return { values: [...this.options.keys()].filter(value => this.options.get(value).checked) };
     }
 
     setModel(model) {
-        for (const [status, checkbox] of this.options) {
-            checkbox.checked = !model || model.values.includes(status);
+        for (const [value, checkbox] of this.options) {
+            checkbox.checked = !model || model.values.includes(value);
         }
         this.updateSelectAll();
     }
@@ -227,12 +318,27 @@ class StatusFilter {
 function setImageDone(imageKey, done) {
     if (done) doneImages.add(imageKey);
     else doneImages.delete(imageKey);
-    for (const [id, row] of resultRows) {
-        if (row.imageKey !== imageKey) continue;
+    for (const id of imageResultIds.get(imageKey) || []) {
+        const row = resultRows.get(id);
         resultRows.set(id, { ...row, done });
         pendingResultIds.add(id);
     }
     flushResults();
+}
+
+async function changeImageDone(imageKey, done) {
+    const session = reviewSession;
+    setImageDone(imageKey, done);
+    if (!session) return;
+    try {
+        await ipcRenderer.invoke('app:mark-scan-image-done', session, imageKey, done);
+    } catch (error) {
+        if (session !== reviewSession || doneImages.has(imageKey) !== done) return;
+        setImageDone(imageKey, !done);
+        const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+        operationStatus.textContent = 'Could not save review progress. ' + message;
+        log(operationStatus.textContent);
+    }
 }
 
 function renderDoneCell({ data }) {
@@ -242,23 +348,20 @@ function renderDoneCell({ data }) {
     checkbox.checked = data.done;
     checkbox.title = data.done ? 'Clear done for all variants' : 'Mark as done for all variants';
     checkbox.setAttribute('aria-label', checkbox.title + ' of ' + data.image);
-    checkbox.onclick = async event => {
+    checkbox.onclick = event => {
         event.stopPropagation();
-        const done = checkbox.checked;
-        const session = reviewSession;
-        setImageDone(data.imageKey, done);
-        if (!session) return;
-        try {
-            await ipcRenderer.invoke('app:mark-scan-image-done', session, data.imageKey, done);
-        } catch (error) {
-            if (session !== reviewSession || doneImages.has(data.imageKey) !== done) return;
-            setImageDone(data.imageKey, !done);
-            const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '');
-            operationStatus.textContent = 'Could not save review progress. ' + message;
-            log(operationStatus.textContent);
-        }
+        changeImageDone(data.imageKey, checkbox.checked);
     };
     return checkbox;
+}
+
+const doneOptions = [[true, 'Done'], [false, 'Not done']];
+
+function updateGridCount(api, id) {
+    let total = 0;
+    api.forEachLeafNode(() => { total++; });
+    const shown = api.getDisplayedRowCount();
+    byId(id).textContent = '(' + number.format(shown) + '/' + number.format(total) + ')';
 }
 
 const results = {
@@ -266,11 +369,15 @@ const results = {
         { field: 'image', headerName: 'Image', flex: 1.1, minWidth: 110, tooltipField: 'source' },
         {
             field: 'done', headerName: 'Done', width: 85, cellRenderer: renderDoneCell,
-            filterValueGetter: ({ data }) => data.done ? 'Done' : 'Open',
+            filter: CheckboxFilter, filterParams: { options: doneOptions },
         },
-        { field: 'recipe', tooltipField: 'recipe', flex: 1.2, minWidth: 116 },
         {
-            field: 'status', width: 96, tooltipField: 'error', filter: StatusFilter,
+            field: 'recipe', tooltipField: 'recipe', flex: 1.2, minWidth: 116,
+            filter: CheckboxFilter, filterParams: { options: imageMagickRecipes.map(({ name }) => [name, name]) },
+        },
+        {
+            field: 'status', width: 96, tooltipField: 'error',
+            filter: CheckboxFilter, filterParams: { options: Object.entries(resultStatuses) },
             valueFormatter: ({ value }) => resultStatuses[value] || value,
             cellClassRules: {
                 'result-kept': ({ value }) => value === 'COMPRESSED',
@@ -279,7 +386,12 @@ const results = {
             },
         },
         {
-            field: 'originalSize', headerName: 'Original size', width: 116,
+            field: 'reduction', headerName: '% reduction', width: 116,
+            filter: 'agNumberColumnFilter',
+            valueFormatter: formatReduction,
+        },
+        {
+            field: 'originalSize', headerName: 'Original Size', width: 116,
             filter: 'agNumberColumnFilter', valueFormatter: ({ value }) => formatBytes(value),
         },
         {
@@ -287,13 +399,8 @@ const results = {
             filter: 'agNumberColumnFilter', valueFormatter: ({ value }) => formatBytes(value),
         },
         {
-            field: 'saved', width: 88,
+            field: 'saved', headerName: 'Saved', width: 88,
             filter: 'agNumberColumnFilter', valueFormatter: ({ value }) => formatBytes(value),
-        },
-        {
-            field: 'reduction', headerName: '% reduction', width: 116,
-            filter: 'agNumberColumnFilter',
-            valueFormatter: ({ value }) => Number.isFinite(value) ? number.format(value) + '%' : '—',
         },
     ],
     defaultColDef: { sortable: true, resizable: true, filter: 'agTextColumnFilter' },
@@ -305,19 +412,96 @@ const results = {
     getRowNodeId: row => row.id,
     rowHeight: 29,
     headerHeight: 31,
+    isExternalFilterPresent: () => selectedResultImage !== undefined,
+    doesExternalFilterPass: ({ data }) => data.imageKey === selectedResultImage,
+    onModelUpdated: ({ api }) => updateGridCount(api, 'result-count'),
     onRowClicked: ({ data }) => compareResult(data),
     onCellKeyDown: ({ data, event, column }) => {
         if (!data || event.target?.tagName === 'INPUT') return;
         if (column.getColId() === 'done') {
             if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
-                setImageDone(data.imageKey, !data.done);
+                changeImageDone(data.imageKey, !data.done);
             }
         } else if (event.key === 'Enter') {
             compareResult(data);
         }
     },
 };
+
+const groupedResults = {
+    columnDefs: [
+        { field: 'image', headerName: 'Image', width: 160, minWidth: 80, tooltipField: 'imageKey' },
+        {
+            field: 'done', headerName: 'Done', width: 100, minWidth: 90,
+            filter: CheckboxFilter, filterParams: { options: doneOptions },
+            valueFormatter: ({ value }) => value ? 'Done' : 'Not done',
+        },
+        {
+            field: 'reduction', headerName: 'Best % reduction', width: 150, minWidth: 135,
+            sort: 'desc', valueFormatter: formatReduction,
+        },
+    ],
+    defaultColDef: { sortable: true, resizable: true },
+    suppressMenuHide: true,
+    suppressColumnVirtualisation: true,
+    overlayNoRowsTemplate: '<span class="ag-overlay-no-rows-center">Images appear as variants finish.</span>',
+    animateRows: false,
+    rowData: [],
+    rowSelection: 'single',
+    getRowNodeId: row => row.imageKey,
+    rowHeight: 29,
+    headerHeight: 31,
+    onGridSizeChanged: scheduleGroupedColumnFit,
+    onModelUpdated: ({ api }) => {
+        updateGridCount(api, 'grouped-result-count');
+        scheduleGroupedColumnFit();
+    },
+    onColumnResized: ({ source }) => {
+        if (source === 'uiColumnDragged') groupedWidthsCustomized = true;
+    },
+    onSelectionChanged: ({ api }) => showImageResults(api.getSelectedRows()[0]),
+    onCellKeyDown: ({ node, event }) => {
+        if (event.key !== 'Enter' || !node.data) return;
+        event.preventDefault();
+        node.setSelected(true, true);
+    },
+};
+
+let groupedWidthsCustomized = false;
+let groupedFitFrame;
+
+function scheduleGroupedColumnFit() {
+    if (groupedWidthsCustomized || groupedFitFrame !== undefined) return;
+    groupedFitFrame = requestAnimationFrame(() => {
+        groupedFitFrame = undefined;
+        if (groupedWidthsCustomized) return;
+        const viewport = byId('groupedImageGrid').querySelector('.ag-header-viewport');
+        if (!viewport?.clientWidth) return;
+
+        const columns = groupedResults.columnApi;
+        columns.autoSizeColumns(['done', 'reduction', 'image']);
+        const image = columns.getColumn('image');
+        const statusWidth = columns.getColumn('done').getActualWidth();
+        const reductionWidth = columns.getColumn('reduction').getActualWidth();
+        const room = viewport.clientWidth - statusWidth - reductionWidth;
+        if (image.getActualWidth() > room) columns.setColumnWidth('image', room);
+    });
+}
+
+const showAllResults = byId('show-all-results');
+
+function showImageResults(group) {
+    if (selectedResultImage === group?.imageKey) return;
+    selectedResultImage = group?.imageKey;
+    const scope = byId('result-image-scope');
+    scope.textContent = group?.image || '';
+    scope.title = group?.imageKey || '';
+    scope.hidden = !group;
+    showAllResults.disabled = !group;
+    results.api.onFilterChanged();
+    if (results.api.getDisplayedRowCount()) results.api.ensureIndexVisible(0, 'top');
+}
 
 const activity = {
     columnDefs: [
@@ -336,15 +520,42 @@ const activity = {
     rowData: [],
     rowHeight: 27,
     headerHeight: 30,
+    onModelUpdated: ({ api }) => updateGridCount(api, 'activity-count'),
 };
 
-const resultsGrid = byId('imageGrid');
-new agGrid.Grid(resultsGrid, results);
+for (const [id, options] of [['imageGrid', results], ['groupedImageGrid', groupedResults]]) {
+    const grid = byId(id);
+    new agGrid.Grid(grid, options);
+    // Draw virtual rows brought into view by scrolling before Chromium paints.
+    for (const viewport of grid.querySelectorAll('.ag-body-viewport, .ag-center-cols-viewport')) {
+        viewport.addEventListener('scroll', () => options.api.flushAllAnimationFrames(), { passive: true });
+    }
+}
 new agGrid.Grid(byId('logGrid'), activity);
+showAllResults.onclick = () => groupedResults.api.deselectAll();
 
-// Draw virtual rows brought into view by scrolling before Chromium paints.
-for (const viewport of resultsGrid.querySelectorAll('.ag-body-viewport, .ag-center-cols-viewport')) {
-    viewport.addEventListener('scroll', () => results.api.flushAllAnimationFrames(), { passive: true });
+function summarizeImage(imageKey) {
+    let image;
+    let reduction;
+    for (const id of imageResultIds.get(imageKey)) {
+        const row = resultRows.get(id);
+        image ??= row.image;
+        if (Number.isFinite(row.reduction) && (reduction === undefined || row.reduction > reduction)) {
+            reduction = row.reduction;
+        }
+    }
+    return { imageKey, image, reduction, done: doneImages.has(imageKey) };
+}
+
+function applyResultRows(api, rows, rowId) {
+    const add = [];
+    const update = [];
+    for (const row of rows) {
+        if (api.getRowNode(row[rowId])) update.push(row);
+        else add.push(row);
+    }
+    api.applyTransaction({ add, update });
+    api.flushAllAnimationFrames();
 }
 
 function flushResults() {
@@ -352,58 +563,62 @@ function flushResults() {
     resultFlushTimer = undefined;
     if (!pendingResultIds.size) return;
 
-    const add = [];
-    const update = [];
-    for (const id of pendingResultIds) {
-        const row = resultRows.get(id);
-        if (results.api.getRowNode(id)) update.push(row);
-        else add.push(row);
-    }
+    const variants = [...pendingResultIds].map(id => resultRows.get(id));
+    const images = new Set(variants.map(row => row.imageKey));
     pendingResultIds.clear();
-    results.api.applyTransaction({ add, update });
-    results.api.flushAllAnimationFrames();
-    const count = resultRows.size;
-    byId('result-count').textContent = count + (count === 1 ? ' variant' : ' variants');
+    applyResultRows(results.api, variants, 'id');
+    applyResultRows(groupedResults.api, [...images].map(summarizeImage), 'imageKey');
 }
 
-const divider = byId('grid-divider');
-const monitor = divider.parentElement;
-let dragOffset;
+function setupGridDivider(divider, shareProperty) {
+    const container = divider.parentElement;
+    const upperPane = divider.previousElementSibling;
+    let dragOffset;
 
-function resizePanes(height) {
-    const dividerHeight = divider.offsetHeight;
-    const minimum = parseFloat(getComputedStyle(monitor).getPropertyValue('--pane-minimum'));
-    const total = monitor.clientHeight;
-    const pixels = Math.max(minimum, Math.min(total - dividerHeight - minimum, height));
-    const percentage = (100 * pixels) / total;
-    monitor.style.setProperty('--results-share', percentage + '%');
-    divider.setAttribute('aria-valuenow', String(Math.round(percentage)));
-}
+    function resizePanes(height) {
+        const total = container.clientHeight;
+        if (!total) return;
+        const proportion = Math.min(100, Math.max(0, 100 * height / total));
+        container.style.setProperty(shareProperty, proportion + '%');
+    }
 
-divider.onpointerdown = event => {
-    if (event.button !== 0 || dragOffset !== undefined) return;
-    dragOffset = event.clientY - divider.getBoundingClientRect().top;
-    divider.setPointerCapture(event.pointerId);
-};
+    const observer = new ResizeObserver(() => {
+        if (container.clientHeight) {
+            const proportion = Math.round(100 * upperPane.offsetHeight / container.clientHeight);
+            divider.setAttribute('aria-valuenow', String(proportion));
+        }
+    });
+    observer.observe(upperPane);
+    observer.observe(container);
 
-divider.onpointermove = event => {
-    if (!divider.hasPointerCapture(event.pointerId)) return;
-    resizePanes(event.clientY - monitor.getBoundingClientRect().top - dragOffset);
-};
-
-divider.onlostpointercapture = () => { dragOffset = undefined; };
-divider.onkeydown = event => {
-    const currentHeight = divider.getBoundingClientRect().top - monitor.getBoundingClientRect().top;
-    const heights = {
-        ArrowUp: currentHeight - 24,
-        ArrowDown: currentHeight + 24,
-        Home: 0,
-        End: monitor.clientHeight,
+    divider.onpointerdown = event => {
+        if (event.button !== 0 || dragOffset !== undefined) return;
+        dragOffset = event.clientY - divider.getBoundingClientRect().top;
+        divider.setPointerCapture(event.pointerId);
     };
-    if (!Object.prototype.hasOwnProperty.call(heights, event.key)) return;
-    event.preventDefault();
-    resizePanes(heights[event.key]);
-};
+
+    divider.onpointermove = event => {
+        if (!divider.hasPointerCapture(event.pointerId)) return;
+        resizePanes(event.clientY - container.getBoundingClientRect().top - dragOffset);
+    };
+
+    divider.onlostpointercapture = () => { dragOffset = undefined; };
+    divider.onkeydown = event => {
+        const currentHeight = upperPane.offsetHeight;
+        const heights = {
+            ArrowUp: currentHeight - 24,
+            ArrowDown: currentHeight + 24,
+            Home: 0,
+            End: container.clientHeight,
+        };
+        if (!Object.prototype.hasOwnProperty.call(heights, event.key)) return;
+        event.preventDefault();
+        resizePanes(heights[event.key]);
+    };
+}
+
+setupGridDivider(byId('results-divider'), '--grouped-share');
+setupGridDivider(byId('grid-divider'), '--results-share');
 
 function log(message, timestamp = Date.now()) {
     const row = { id: String(++logSequence), timestamp, message: String(message) };
@@ -427,14 +642,17 @@ function startJob(channel, args, source, scanKind, restoring = false) {
     flushResults();
     activity.api.flushAsyncTransactions();
     results.api.setRowData([]);
+    groupedResults.api.setRowData([]);
+    showImageResults();
     activity.api.setRowData([]);
     logRows = [];
     resultRows.clear();
+    imageResultIds.clear();
     doneImages.clear();
+    resultGeneration++;
     reviewSession = undefined;
     deferredPreview = undefined;
     lastScanProgress = undefined;
-    byId('result-count').textContent = '0 variants';
     updatePreview(source);
     const checkingSitemap = scanKind === 'sitemap';
     operationStatus.textContent = restoring ? 'Opening saved scan…'
@@ -649,6 +867,8 @@ ipcRenderer.on('main:compression-result', (_event, result) => {
             ? (100 * saved) / result.originalSize : undefined,
     };
     resultRows.set(id, row);
+    if (!imageResultIds.has(imageKey)) imageResultIds.set(imageKey, new Set());
+    imageResultIds.get(imageKey).add(id);
     pendingResultIds.add(id);
     resultFlushTimer ??= setTimeout(flushResults, 75);
     if (!previewOutput && result.status === 'COMPRESSED') {
@@ -701,11 +921,12 @@ function exampleCommand(template, inputFile, outputFile) {
 function showHelpRecipes() {
     const input = helpInput.value;
     const animated = input === 'animation.gif';
+    const webp = input === 'animation.webp' ? 'animated' : undefined;
     const magickInput = animated ? gifIntermediatePath(input) : input;
     const ffmpegCommand = animated ? exampleCommand(animatedGifRecipe.template, input, magickInput) : '';
     helpGifWorkflow.hidden = !animated;
     helpGifWorkflow.textContent = animatedGifRecipe.description;
-    helpRecipes.replaceChildren(...applicableImageMagickRecipes(magickInput).map(recipe => {
+    helpRecipes.replaceChildren(...applicableImageMagickRecipes(magickInput, webp).map(recipe => {
         const article = document.createElement('article');
         const heading = document.createElement('h3');
         heading.textContent = recipe.name;

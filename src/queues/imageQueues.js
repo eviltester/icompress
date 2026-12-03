@@ -12,6 +12,7 @@ const Persist = require("../persistence/imagePersistence");
 const { signal } = require('../app/scanCancellation');
 const path = require('path');
 const { applicableImageMagickRecipes } = require('../compression/recipes');
+const { readWebpKind } = require('../compression/webp');
 
 function ImageQueueNamesEnum(){
     this.IMAGES_TO_SCAN = "IMAGES_TO_SCAN";
@@ -74,7 +75,8 @@ class ImageQueueManager{
             image.setRootFolder(this.session.folder);
             image.setFileDirPath(path.dirname(saved.source));
             for (const result of saved.variants.values()) this.onResult?.(result);
-            if (applicableImageMagickRecipes(saved.source).every(recipe => saved.variants.has(recipe.name))) {
+            const recipes = applicableImageMagickRecipes(saved.source, readWebpKind(saved.source));
+            if (recipes.every(recipe => saved.variants.has(recipe.name))) {
                 image.setState(ImageStates.COMPRESSED_VIA_IMAGEMAGICK);
                 this.imageQueues.addToQueue(image, QueueNames.COMPRESSED_IMAGES);
             } else {

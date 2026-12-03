@@ -11,6 +11,25 @@ function PageStatesEnum(){
 
 const States = new PageStatesEnum();
 
+function* srcsetUrls(srcset) {
+    let remaining = srcset;
+    while (remaining) {
+        remaining = remaining.replace(/^[,\t\n\f\r ]+/, '');
+        const url = remaining.match(/^[^\t\n\f\r ]+/)?.[0];
+        if (!url) return;
+        // A URL can contain commas. Only skip descriptors after its whitespace.
+        if (url.endsWith(',')) {
+            yield url.replace(/,+$/, '');
+            remaining = remaining.slice(url.length);
+        } else {
+            yield url;
+            const next = remaining.indexOf(',', url.length);
+            if (next === -1) return;
+            remaining = remaining.slice(next + 1);
+        }
+    }
+}
+
 class Page{
 
     #url;
@@ -84,17 +103,27 @@ class Page{
         const imageUrls = new Set();
         try {
             const document = this.#dom.window.document;
-            for (const image of document.querySelectorAll('img[src]')) {
-                const src = image.getAttribute('src').trim();
-                if (!src) continue;
+            const addImage = (src, webpOnly = false) => {
+                if (!src) return;
                 try {
                     const url = new URL(src, document.baseURI);
                     if (url.protocol === 'http:' || url.protocol === 'https:') {
+                        if (webpOnly && !url.pathname.toLowerCase().endsWith('.webp')) return;
                         url.hash = '';
                         imageUrls.add(url.href);
                     }
                 } catch {
                     // Ignore malformed image URLs without dropping the whole page.
+                }
+            };
+            for (const image of document.querySelectorAll('img[src]')) {
+                addImage(image.getAttribute('src').trim());
+            }
+            for (const source of document.querySelectorAll('picture > source[srcset], img[srcset]')) {
+                const type = source.getAttribute('type')?.split(';', 1)[0].trim().toLowerCase();
+                const webpSource = source.tagName === 'SOURCE' && type === 'image/webp';
+                for (const src of srcsetUrls(source.getAttribute('srcset'))) {
+                    addImage(src, !webpSource);
                 }
             }
         } finally {

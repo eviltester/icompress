@@ -16,6 +16,7 @@ const ImageMagick = require("../shell/imageMagickWrapper");
 const Persist = require("../persistence/imagePersistence");
 const { checkCancelled } = require('../app/scanCancellation');
 const { gifIntermediatePath } = require('./recipes');
+const { webpKind } = require('./webp');
 
 const Events = require("../logging/events");
 
@@ -46,10 +47,10 @@ async function ffmpegCompress(image, inputFile, outputFile, forceCompress) {
     }
 }
 
-async function imageMagickCompress(image, inputFile, outputFile, forceCompress, onResult, cachedResults) {
+async function imageMagickCompress(image, inputFile, outputFile, forceCompress, onResult, cachedResults, webp) {
     image.setState(ImageStates.COMPRESSING_VIA_IMAGEMAGICK);
     let succeeded = false;
-    for (const command of ImageMagick.applicableCommands(inputFile)) {
+    for (const command of ImageMagick.applicableCommands(inputFile, webp)) {
         checkCancelled();
         const cached = cachedResults?.get(command.name);
         if (cached) {
@@ -116,7 +117,7 @@ async function compressTo(image, outputFolder, forceCompressFfmpeg, forceCompres
         await ffmpegCompress(image, inputFile, intermediate, forceCompressFfmpeg);
         return imageMagickCompress(image, intermediate, outputFile, forceCompressImageMagick, onResult, cachedResults);
     }
-    return imageMagickCompress(image, inputFile, outputFile, forceCompressImageMagick, onResult, cachedResults);
+    return imageMagickCompress(image, inputFile, outputFile, forceCompressImageMagick, onResult, cachedResults, webpKind(data));
 }
 
 module.exports={

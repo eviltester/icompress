@@ -16,6 +16,23 @@ function paletteRecipe(colours, depth, alphaPosition) {
     };
 }
 
+const webpRecipes = [
+    {
+        name: 'qualityWebP',
+        template: 'magick convert ${inputFileName} -coalesce -strip -quality 80 ' +
+            '-define webp:lossless=false -define webp:method=6 ${outputFileName}',
+        outputAppend: 'webp',
+        description: 'Writes lossy WebP at quality 80 with transparency and support for multiple frames.',
+    },
+    {
+        name: 'losslessWebP',
+        template: 'magick convert ${inputFileName} -coalesce -strip -quality 100 ' +
+            '-define webp:lossless=true -define webp:exact=true -define webp:method=6 ${outputFileName}',
+        outputAppend: 'webp',
+        description: 'Writes lossless WebP and preserves color values in transparent areas.',
+    },
+];
+
 const imageMagickRecipes = [
     {
         name: 'quality',
@@ -58,6 +75,7 @@ const imageMagickRecipes = [
         outputAppend: 'png',
         description: 'Writes PNG with lossless compression and filtering settings from quality 85. This recipe applies no palette reduction.',
     },
+    ...webpRecipes,
 ];
 
 const animatedGifRecipe = {
@@ -65,14 +83,16 @@ const animatedGifRecipe = {
     description: 'FFmpeg drops near-duplicate frames, resamples the animation to 3 frames per second, and generates and applies a GIF colour palette. ImageMagick then uses that intermediate GIF as its input.',
 };
 
-function applicableImageMagickRecipes(fileName) {
-    const extension = Path.extname(fileName);
+function applicableImageMagickRecipes(fileName, webp) {
+    const extension = Path.extname(fileName).toLowerCase();
+    // Preserve animation and keep the correct output format when the source extension is misleading.
+    if (webp === 'animated' || (webp === 'still' && extension !== '.webp')) return webpRecipes;
     return imageMagickRecipes.filter(recipe => recipe.outputAppend !== 'jpg' || extension !== '.png');
 }
 
 function imageMagickOutputPath(recipe, outputFileName) {
     const { dir, name, ext } = Path.parse(outputFileName);
-    const extension = recipe.outputAppend && !outputFileName.endsWith(recipe.outputAppend)
+    const extension = recipe.outputAppend && ext.toLowerCase() !== '.' + recipe.outputAppend
         ? '.' + recipe.outputAppend : ext;
     return Path.join(dir, recipe.name + '_' + name + extension);
 }

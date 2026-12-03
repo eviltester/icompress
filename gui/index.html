@@ -16,9 +16,12 @@
             <h1>Image Squishy</h1>
             <p>Optimise an image or scan a website.</p>
         </div>
-        <div class="job-status">
-            <span id="spinner" class="spinner" aria-hidden="true" hidden></span>
-            <span id="operation-status" role="status">Ready</span>
+        <div class="header-actions">
+            <div class="job-status">
+                <span id="spinner" class="spinner" aria-hidden="true" hidden></span>
+                <span id="operation-status" role="status">Ready</span>
+            </div>
+            <button id="open-save-audit" type="button" aria-haspopup="dialog">Audit list</button>
         </div>
     </header>
     <nav class="tabs" role="tablist" aria-label="Image Squishy views">
@@ -107,18 +110,32 @@
         </aside>
 
         <div class="monitor">
-            <section class="card grid-panel results">
-                <header class="section-heading">
-                    <h2>Compression results</h2>
-                    <p id="result-count">0 variants</p>
-                </header>
-                <div id="imageGrid" class="ag-theme-alpine" aria-label="Compression results"></div>
-            </section>
+            <div class="result-panes">
+                <section class="card grid-panel grouped-results">
+                    <header class="section-heading">
+                        <h2>Grouped compression results <span class="grid-count" id="grouped-result-count">(0/0)</span></h2>
+                    </header>
+                    <div id="groupedImageGrid" class="ag-theme-alpine" aria-label="Grouped compression results"></div>
+                </section>
+                <div id="results-divider" class="grid-divider" role="separator" aria-orientation="horizontal"
+                     aria-label="Resize grouped and detailed compression results" aria-controls="groupedImageGrid imageGrid"
+                     aria-valuemin="0" aria-valuemax="100" aria-valuenow="35" tabindex="0"></div>
+                <section class="card grid-panel results">
+                    <header class="section-heading">
+                        <h2>Compression results <span class="grid-count" id="result-count">(0/0)</span></h2>
+                        <div class="result-toolbar">
+                            <p id="result-image-scope" class="result-image-scope" hidden></p>
+                            <button id="show-all-results" type="button" aria-controls="imageGrid" disabled>Show all</button>
+                        </div>
+                    </header>
+                    <div id="imageGrid" class="ag-theme-alpine" aria-label="Compression results"></div>
+                </section>
+            </div>
             <div id="grid-divider" class="grid-divider" role="separator" aria-orientation="horizontal"
-                 aria-label="Resize compression results and activity" aria-controls="imageGrid logGrid"
+                 aria-label="Resize compression results and activity" aria-controls="groupedImageGrid imageGrid logGrid"
                  aria-valuemin="0" aria-valuemax="100" aria-valuenow="70" tabindex="0"></div>
             <section class="card grid-panel activity">
-                <header class="section-heading"><h2>Activity</h2></header>
+                <header class="section-heading"><h2>Activity <span class="grid-count" id="activity-count">(0/0)</span></h2></header>
                 <div id="logGrid" class="ag-theme-alpine" aria-label="Compression activity"></div>
             </section>
         </div>
@@ -178,7 +195,9 @@
                 <select id="help-input-format">
                     <option value="photo.jpg">JPEG photo</option>
                     <option value="image.png">PNG image</option>
+                    <option value="image.webp">WebP image</option>
                     <option value="animation.gif">Animated GIF</option>
+                    <option value="animation.webp">Animated WebP</option>
                 </select>
             </div>
             <p>Choose Animated GIF to see the FFmpeg step followed by the ImageMagick command. Replace the example filenames with your own and use the executable paths from Options if needed.</p>
@@ -224,6 +243,18 @@
             </figure>
         </div>
         <p id="comparison-save-status" role="status" class="comparison-save-status" hidden></p>
+    </dialog>
+    <dialog id="save-audit-dialog" class="card save-audit-dialog" aria-labelledby="save-audit-title">
+        <header class="section-heading">
+            <h2 id="save-audit-title">Image save audit</h2>
+            <div class="save-audit-actions">
+                <button id="copy-save-audit" type="button" class="primary" disabled>Copy audit list</button>
+                <button id="clear-save-audit" type="button" disabled>Clear audit list</button>
+                <form method="dialog"><button autofocus>Close</button></form>
+            </div>
+        </header>
+        <textarea id="save-audit-entries" aria-label="Saved image audit entries" readonly spellcheck="false"></textarea>
+        <p id="save-audit-status" role="status"></p>
     </dialog>
 </body>
 </html>

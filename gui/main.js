@@ -4,9 +4,14 @@ const fs = require('fs').promises;
 const { randomUUID } = require('crypto');
 const { Worker } = require('worker_threads');
 const Events = require('../src/logging/events');
+const { createSaveAudit } = require('../src/persistence/saveAudit');
 const { saveDoneImage } = require('../src/persistence/scanSession');
+const { suggestedSaveFilename } = require('./saveFilename');
 const { refreshTools } = require('./toolSettings');
 
+const iconDirectory = path.join(__dirname, 'assets');
+const appIcon = path.join(iconDirectory, 'image-squishy.png');
+const saveAudit = createSaveAudit(path.join(app.getPath('userData'), 'image-save-audit.txt'));
 let win;
 let activeJob;
 let reviewSession;
@@ -24,6 +29,7 @@ function createWindow() {
         height: 790,
         minWidth: 550,
         minHeight: 510,
+        icon: process.platform === 'win32' ? path.join(iconDirectory, 'image-squishy.ico') : appIcon,
         webPreferences: {
             preload: path.join(__dirname, 'preload.js'),
             nodeIntegration: true,
@@ -66,6 +72,7 @@ if (app.requestSingleInstanceLock()) {
         else if (app.isReady()) createWindow();
     });
     app.whenReady().then(() => {
+        if (process.platform === 'darwin') app.dock.setIcon(appIcon);
         createWindow();
         app.on('activate', () => {
             if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -194,25 +201,67 @@ ipcMain.on('app:restart-scan', event => {
     if (current?.phase === 'paused') launchWorker(current);
 });
 
-ipcMain.handle('app:save-compressed-image', async (event, source) => {
-    if (!win || event.sender !== win.webContents || typeof source !== 'string' || !path.isAbsolute(source)) {
+ipcMain.handle('app:save-compressed-image', async (event, source, original) => {
+    if (!win || event.sender !== win.webContents || typeof source !== 'string' || !path.isAbsolute(source) ||
+        typeof original !== 'string' || !original.trim()) {
         throw new Error('Select a compressed image first.');
     }
+    const session = reviewSession;
     const { canceled, filePath } = await dialog.showSaveDialog(win, {
         title: 'Save compressed image as',
-        defaultPath: path.basename(source),
+        defaultPath: suggestedSaveFilename(source, original),
     });
     if (canceled || !filePath) return;
-    if (path.resolve(filePath) === path.resolve(source)) return filePath;
 
-    const temporary = path.join(path.dirname(filePath), `.image-squishy-${randomUUID()}.tmp`);
-    try {
-        await fs.copyFile(source, temporary);
-        await fs.rename(temporary, filePath);
-    } finally {
-        await fs.rm(temporary, { force: true });
+    if (path.resolve(filePath) === path.resolve(source)) {
+        if (!(await fs.stat(source)).isFile()) throw new Error('The compressed image file is unavailable.');
+    } else {
+        const temporary = path.join(path.dirname(filePath), '.image-squishy-' + randomUUID() + '.tmp');
+        try {
+            await fs.copyFile(source, temporary);
+            await fs.rename(temporary, filePath);
+        } finally {
+            await fs.rm(temporary, { force: true });
+        }
     }
-    return filePath;
+
+    const saved = { destination: filePath };
+    try {
+        await saveAudit.append(original, filePath);
+        send('main:save-audit-updated');
+    } catch (error) {
+        saved.auditError = error.message;
+    }
+    if (session) {
+        try {
+            saveDoneImage(session, original, true);
+        } catch (error) {
+            saved.reviewError = error.message;
+        }
+    }
+    return saved;
+});
+
+ipcMain.handle('app:read-save-audit', event => {
+    if (!win || event.sender !== win.webContents) throw new Error('Open the audit list from Image Squishy.');
+    return saveAudit.read();
+});
+
+ipcMain.handle('app:clear-save-audit', async event => {
+    if (!win || event.sender !== win.webContents) throw new Error('Open the audit list from Image Squishy.');
+    const { response } = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: 'Clear audit list',
+        message: 'Clear all entries from the audit list?',
+        detail: 'The next saved image starts a new audit.',
+        buttons: ['Cancel', 'Clear audit list'],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+    });
+    if (response !== 1) return false;
+    await saveAudit.clear();
+    return true;
 });
 
 ipcMain.handle('app:compress-choose-input-file', async () => {
