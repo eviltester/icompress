@@ -4,6 +4,8 @@ Image Squishy is a desktop app for compressing local images and finding images
 to compress on a web page or across a sitemap. The **Help** tab explains the
 compression recipes and shows their ImageMagick and FFmpeg commands.
 
+![](image-squishy.png)
+
 ## Run the desktop app
 
 Install ImageMagick and FFmpeg on your computer. If Image Squishy cannot find
